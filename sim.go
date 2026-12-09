@@ -3,7 +3,6 @@ package main
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"io"
 	"math"
@@ -34,6 +33,8 @@ type SimArduino struct {
 	gasEvent time.Time
 	kick     chan struct{}
 	inbuf    []byte
+	lastCmdN uint32 // freshness state, like the sketch
+	haveCmd  bool
 }
 
 func NewSimArduino(v Verifier) *SimArduino { return &SimArduino{verifier: v} }
@@ -45,6 +46,7 @@ func (s *SimArduino) Dial(ctx context.Context) Dialer {
 		s.mu.Lock()
 		s.seq, s.relay, s.trigger, s.lockdown, s.rfid = 0, 0, TriggerInit, 0, "NONE"
 		s.gas, s.gasLow, s.kick = 1017, 0, make(chan struct{}, 1)
+		s.haveCmd, s.lastCmdN = false, 0
 		s.mu.Unlock()
 		go s.loop(ctx, w)
 		return &simConn{r: r, s: s}, nil
@@ -118,8 +120,8 @@ func (s *SimArduino) poke() {
 	}
 }
 
-// receive parses command lines written by the Pi, like handleCommand() in
-// the sketch (which ignores "src" and reports DASHBOARD_UI). It never blocks.
+// receive parses command lines written by the Pi like handleCommand() in the
+// sketch: only signed, fresh commands are executed. It never blocks.
 func (s *SimArduino) receive(p []byte) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -131,8 +133,9 @@ func (s *SimArduino) receive(p []byte) {
 		}
 		line := s.inbuf[:i]
 		s.inbuf = s.inbuf[i+1:]
-		var c Command
-		if json.Unmarshal(line, &c) != nil {
+		c, ok := s.accept(line)
+		if !ok {
+			s.trigger = TriggerCmdRejected
 			continue
 		}
 		switch c.Cmd {
@@ -146,7 +149,11 @@ func (s *SimArduino) receive(p []byte) {
 				ms = 5000
 			}
 			ms = min(ms, 60000)
-			s.relay, s.trigger, s.relockAt = 1, TriggerDashboard, time.Now().Add(time.Duration(ms)*time.Millisecond)
+			src := TriggerDashboard
+			if c.Src == TriggerRFID || c.Src == TriggerGasEmergency {
+				src = c.Src
+			}
+			s.relay, s.trigger, s.relockAt = 1, src, time.Now().Add(time.Duration(ms)*time.Millisecond)
 		case "LOCK":
 			s.relay, s.relockAt, s.trigger = 0, time.Time{}, TriggerDashboard
 		case "LOCKDOWN":
@@ -158,6 +165,17 @@ func (s *SimArduino) receive(p []byte) {
 		}
 	}
 	s.poke()
+}
+
+// accept mirrors authenticCommand() in the sketch: valid signature, n within
+// the last 40 telemetry frames and strictly greater than the last accepted n.
+func (s *SimArduino) accept(line []byte) (Command, bool) {
+	c, ok := VerifyCommand(line, s.verifier)
+	if !ok || c.N > s.seq || s.seq-c.N > 40 || (s.haveCmd && c.N <= s.lastCmdN) {
+		return c, false
+	}
+	s.haveCmd, s.lastCmdN = true, c.N
+	return c, true
 }
 
 // Inject simulates a physical event. kind: rfid (arg = tag), gas (arg on/off), motion.

@@ -311,3 +311,37 @@ func TestSplitJPEG(t *testing.T) {
 		t.Fatalf("got %d frames", n)
 	}
 }
+
+// An UNLOCK the Arduino never answers is sent once more, then reported.
+func TestUnconfirmedUnlockRetriedOnce(t *testing.T) {
+	r := newRig(t)
+	r.frame(nil)
+	if err := r.h.UnlockDoor("dashboard", 0); err != nil {
+		t.Fatal(err)
+	}
+	r.mu.Lock()
+	n := len(r.sent)
+	r.mu.Unlock()
+	now := time.Now()
+	r.h.Tick(now.Add(RetryAfter + 50*time.Millisecond))
+	r.h.Tick(now.Add(2 * RetryAfter))
+	if got := len(r.sent) - n; got != 1 || !strings.Contains(r.sent[len(r.sent)-1], `"UNLOCK"`) {
+		t.Fatalf("want exactly one retry, got %d: %q", got, r.sent[n:])
+	}
+	r.h.Tick(now.Add(4 * time.Second))
+	if r.h.pending != nil {
+		t.Fatal("pending not cleared after 3 s")
+	}
+}
+
+// A rejected command line is not logged as a relay activation.
+func TestCmdRejectedIsNotAnUnlock(t *testing.T) {
+	r := newRig(t)
+	r.frame(nil)
+	r.frame(func(f *Telemetry) { f.Relay, f.Trigger = 1, TriggerDashboard })
+	before := len(r.ev.Query(0, 100, "door", false))
+	r.frame(func(f *Telemetry) { f.Relay, f.Trigger = 1, TriggerCmdRejected })
+	if after := len(r.ev.Query(0, 100, "door", false)); after != before {
+		t.Fatalf("CMD_REJECTED logged as a door event")
+	}
+}

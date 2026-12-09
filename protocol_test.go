@@ -121,3 +121,46 @@ func TestWrongSecretRejected(t *testing.T) {
 		}
 	}
 }
+
+// Reference values computed with keyedSignature() from the sketch over the
+// bytes before ,"sig":" — what authenticCommand() checks on the Arduino.
+func TestCommandSignatureMatchesSketch(t *testing.T) {
+	v, _ := NewVerifier("fnv16", "test-secret")
+	lockdown := CmdLockdown(true)
+	lockdown.N = 42
+	unlock := CmdUnlock(5000, TriggerRFID)
+	unlock.N = 7
+	cases := map[string]Command{
+		`{"cmd":"LOCKDOWN","val":1,"n":42,"sig":"3d5d"}`:                      lockdown,
+		`{"cmd":"UNLOCK","ms":5000,"src":"RFID_GUARDIAN","n":7,"sig":"7d05"}`: unlock,
+	}
+	for want, c := range cases {
+		got := string(bytes.TrimSpace(c.EncodeSigned(v)))
+		if got != want {
+			t.Fatalf("got %s want %s", got, want)
+		}
+		if back, ok := VerifyCommand([]byte(got), v); !ok || back.Cmd != c.Cmd || back.N != c.N {
+			t.Fatalf("verify failed for %s", got)
+		}
+	}
+}
+
+func TestCorruptedCommandRejected(t *testing.T) {
+	v, _ := NewVerifier("fnv16", "test-secret")
+	c := CmdLockdown(true)
+	c.N = 42
+	line := bytes.TrimSpace(c.EncodeSigned(v))
+	// The failure seen on the board: one byte lost inside the line.
+	for i := 1; i < len(line)-1; i++ {
+		lost := append(append([]byte(nil), line[:i]...), line[i+1:]...)
+		if _, ok := VerifyCommand(lost, v); ok {
+			t.Fatalf("accepted with byte %d lost: %s", i, lost)
+		}
+	}
+	if _, ok := VerifyCommand([]byte(`{"cmd":"LOCKDOWN","val":0,"n":42,"sig":"3d5d"}`), v); ok {
+		t.Fatal("changed value accepted with the old signature")
+	}
+	if _, ok := VerifyCommand([]byte(`{"cmd":"LOCKDOWN","val":1}`), v); ok {
+		t.Fatal("unsigned command accepted")
+	}
+}

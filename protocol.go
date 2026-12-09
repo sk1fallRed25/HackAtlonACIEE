@@ -9,15 +9,18 @@ package main
 //	{"seq":142,"pir":1,"t":22.5,"h":46.0,"gas":155,"rfid":"NONE","relay":0,"trigger":"INIT","lockdown":0,"sig":"9f3a"}
 //	signed body: 142|1|22.5|46.0|155|NONE|0|INIT|0
 //
-// Pi -> Arduino: one command per line, only when a decision is made:
+// Pi -> Arduino: one signed command per line, only when a decision is made:
 //
-//	{"cmd":"UNLOCK","ms":5000,"src":"RFID_GUARDIAN"}
-//	{"cmd":"LOCK"}
-//	{"cmd":"LOCKDOWN","val":1}
+//	{"cmd":"UNLOCK","ms":5000,"src":"RFID_GUARDIAN","n":1234,"sig":"a3f2"}
+//	{"cmd":"LOCK","n":1234,"sig":"…"}
+//	{"cmd":"LOCKDOWN","val":1,"n":1234,"sig":"…"}
 //
-// "src" is optional: the current sketch ignores it and reports DASHBOARD_UI
-// for every UNLOCK; with the small patch in the README it reports src as the
-// trigger. The hub logs who requested each unlock either way.
+// sig uses the same keyed signature and secret as telemetry, over every byte
+// before `,"sig":"`, so a command with a lost or changed byte, or forged
+// without the secret, is rejected. n is the last telemetry seq the Pi saw:
+// the sketch only accepts recent commands (n within its last 40 frames) and
+// never the same command twice, so a recorded command cannot be replayed.
+// "src" is reported back by the sketch as the trigger of the unlock.
 
 import (
 	"bytes"
@@ -45,6 +48,7 @@ const (
 	TriggerLockdown       = "LOCKDOWN"        // LOCKDOWN 1 locked the relay
 	TriggerLockdownReject = "LOCKDOWN_REJECT" // UNLOCK refused because lockdown is on
 	TriggerLockdownClear  = "LOCKDOWN_CLEAR"
+	TriggerCmdRejected    = "CMD_REJECTED" // a command failed the signature or freshness check
 )
 
 // Telemetry is one frame sent by the Arduino.
@@ -156,6 +160,7 @@ type Command struct {
 	Ms  int    `json:"ms,omitempty"`
 	Src string `json:"src,omitempty"`
 	Val *int   `json:"val,omitempty"`
+	N   uint32 `json:"n,omitempty"` // freshness: last telemetry seq seen by the Pi
 }
 
 func CmdUnlock(ms int, src string) Command { return Command{Cmd: "UNLOCK", Ms: ms, Src: src} }
@@ -168,10 +173,32 @@ func CmdLockdown(on bool) Command {
 	return Command{Cmd: "LOCKDOWN", Val: &v}
 }
 
-// Encode returns the command as one line, newline included.
+// Encode returns the unsigned command as one line, newline included (logs, tests).
 func (c Command) Encode() []byte {
 	b, _ := json.Marshal(c)
 	return append(b, '\n')
+}
+
+// EncodeSigned returns the command line with sig appended as the last field.
+func (c Command) EncodeSigned(v Verifier) []byte {
+	b, _ := json.Marshal(c)
+	payload := b[:len(b)-1] // without the closing brace
+	return fmt.Appendf(nil, `%s,"sig":"%s"}`+"\n", payload, v.Sign(payload))
+}
+
+// VerifyCommand checks a signed command line and returns the command.
+func VerifyCommand(line []byte, v Verifier) (Command, bool) {
+	var c Command
+	line = bytes.TrimSpace(line)
+	i := bytes.LastIndex(line, sigMarker)
+	if i < 0 || len(line) != i+len(sigMarker)+6 || !bytes.HasSuffix(line, []byte(`"}`)) {
+		return c, false
+	}
+	sig := string(line[i+len(sigMarker) : len(line)-2])
+	if !v.Verify(line[:i], sig) || json.Unmarshal(line, &c) != nil {
+		return c, false
+	}
+	return c, true
 }
 
 // Verifier checks the frame signature (anti-spoofing).

@@ -98,6 +98,24 @@ type Pending struct {
 	User   string    `json:"user,omitempty"`
 	At     time.Time `json:"at"`
 	Sent   bool      `json:"sent"`
+
+	command Command   // what was sent, for one retry
+	sentAt  time.Time // last time it was written
+	retried bool
+}
+
+// RetryAfter: an UNLOCK/LOCK the Arduino has not confirmed by then is sent
+// once more (with a fresh n and signature). The sketch reports every executed
+// command at once, so silence means the line was lost or rejected (e.g. bytes
+// dropped while the MEGA was busy reading the DHT11).
+const RetryAfter = 600 * time.Millisecond
+
+func unlockTrigger(t string) bool {
+	return t == TriggerDashboard || t == TriggerRFID || t == TriggerGasEmergency
+}
+
+func newPending(c Command, source, user string, now time.Time) *Pending {
+	return &Pending{Cmd: c.Cmd, Source: source, User: user, At: now, Sent: true, command: c, sentAt: now}
 }
 
 type Scan struct {
@@ -132,6 +150,14 @@ func NewHome(cfg HomeConfig, v Verifier, users *UserStore, ev *EventLog, appl *A
 		mode: "HOME", lastTag: "NONE",
 		rateLimit: map[string]time.Time{}, tagSeenAt: map[string]time.Time{},
 	}
+}
+
+// LastSeq is the seq of the last valid telemetry frame. The link puts it in
+// every command ("n") so the Arduino can reject stale or replayed commands.
+func (h *Home) LastSeq() uint32 {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.lastSeq
 }
 
 func HashPIN(pin string) [32]byte { return sha256.Sum256([]byte("smarthome-pin:" + pin)) }
@@ -237,12 +263,24 @@ func (h *Home) process(prev Telemetry, had bool, t Telemetry, now time.Time) {
 		switch t.Trigger {
 		case TriggerLockdownReject:
 			h.events.Add(LevelWarn, "door", "Arduino refused UNLOCK: lockdown is active", map[string]any{"seq": t.Seq})
+			if h.pending != nil && h.pending.Cmd == "UNLOCK" {
+				h.pending = nil // a definite answer: do not retry
+			}
 		case TriggerRFIDReadFailed:
 			h.events.Add(LevelInfo, "access", "RFID read failed — tap the tag again", nil)
+		case TriggerCmdRejected:
+			h.events.Add(LevelWarn, "link", "Arduino rejected a command line (damaged, unsigned or stale) — it was not executed", map[string]any{"seq": t.Seq})
 		}
 	}
 
-	if !had || prev.Relay != t.Relay || (t.Relay == 1 && prev.Trigger != t.Trigger) {
+	// LOCK on a door that is already locked changes nothing in the relay:
+	// a locked relay is the confirmation.
+	if p := h.pending; p != nil && p.Cmd == "LOCK" && t.Relay == 0 {
+		h.pending = nil
+	}
+	// A new unlock while the door is already open shows up as a new unlock
+	// trigger; other triggers (rejections, RFID, gas reports) are not relay events.
+	if !had || prev.Relay != t.Relay || (t.Relay == 1 && prev.Trigger != t.Trigger && unlockTrigger(t.Trigger)) {
 		h.onRelay(had, t, now)
 	}
 	if had && prev.Lockdown != t.Lockdown {
@@ -308,8 +346,9 @@ func (h *Home) startGas(t Telemetry, now time.Time) {
 // evacuate keeps the door open (the sketch caps one UNLOCK at 60 s).
 func (h *Home) evacuate(now time.Time) {
 	h.gasUnlockAt = now
-	h.pending = &Pending{Cmd: "UNLOCK", Source: TriggerGasEmergency, User: "evacuation", At: now, Sent: true}
-	h.sendLocked(CmdUnlock(60000, TriggerGasEmergency))
+	c := CmdUnlock(60000, TriggerGasEmergency)
+	h.pending = newPending(c, TriggerGasEmergency, "evacuation", now)
+	h.sendLocked(c)
 }
 
 func (h *Home) onRelay(had bool, t Telemetry, now time.Time) {
@@ -407,8 +446,9 @@ func (h *Home) onScan(tag string, now time.Time) {
 		}
 		// The sketch leaves the relay to the Pi: the hub opens the door.
 		if h.tele.Relay == 0 {
-			h.pending = &Pending{Cmd: "UNLOCK", Source: TriggerRFID, User: u.Name, At: now, Sent: true}
-			h.sendLocked(CmdUnlock(h.cfg.UnlockMs, TriggerRFID))
+			c := CmdUnlock(h.cfg.UnlockMs, TriggerRFID)
+			h.pending = newPending(c, TriggerRFID, u.Name, now)
+			h.sendLocked(c)
 		}
 	case known && u.Enabled:
 		h.alert("access", "Access denied for "+u.Name+": system is in LOCKDOWN", "")
@@ -503,6 +543,12 @@ func (h *Home) Tick(now time.Time) {
 	if h.gasEmergency && h.online && (now.Sub(h.gasUnlockAt) > 50*time.Second ||
 		(h.tele.Relay == 0 && h.pending == nil && now.Sub(h.gasUnlockAt) > 5*time.Second)) {
 		h.evacuate(now)
+		changed = true
+	}
+	if p := h.pending; p != nil && p.Sent && !p.retried && h.online && now.Sub(p.sentAt) > RetryAfter {
+		p.retried, p.sentAt = true, now
+		h.sendLocked(p.command)
+		h.events.Add(LevelInfo, "door", p.Cmd+" not confirmed yet — sent again", map[string]any{"source": p.Source})
 		changed = true
 	}
 	if p := h.pending; p != nil && now.Sub(p.At) > 3*time.Second {
@@ -643,10 +689,11 @@ func (h *Home) UnlockDoor(by string, ms int) error {
 		case ms < 1000 || ms > 15000:
 			return errors.New("ms must be 1000-15000")
 		}
-		if err := h.send(CmdUnlock(ms, TriggerDashboard)); err != nil {
+		c := CmdUnlock(ms, TriggerDashboard)
+		if err := h.send(c); err != nil {
 			return err
 		}
-		h.pending = &Pending{Cmd: "UNLOCK", Source: TriggerDashboard, User: by, At: time.Now(), Sent: true}
+		h.pending = newPending(c, TriggerDashboard, by, time.Now())
 		h.events.Add(LevelInfo, "door", "UNLOCK requested from "+by+" — waiting for the Arduino to confirm", map[string]any{"ms": ms})
 		return nil
 	})
@@ -663,7 +710,7 @@ func (h *Home) LockDoor(by string) error {
 		if err := h.send(CmdLock()); err != nil {
 			return err
 		}
-		h.pending = &Pending{Cmd: "LOCK", Source: TriggerDashboard, User: by, At: time.Now(), Sent: true}
+		h.pending = newPending(CmdLock(), TriggerDashboard, by, time.Now())
 		h.events.Add(LevelInfo, "door", "LOCK requested from "+by, nil)
 		return nil
 	})

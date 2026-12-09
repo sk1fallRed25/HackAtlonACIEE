@@ -2,6 +2,12 @@
 #include <DHT.h>
 #include <MFRC522.h>
 
+// SHARED_SECRET lives in secret.h (not in git). Copy secret.h.example to
+// secret.h next to this file and put the same value in SMARTHOME_SIG_KEY on
+// the Raspberry Pi (mise.local.toml). It signs telemetry (Arduino -> Pi) and
+// commands (Pi -> Arduino).
+#include "secret.h"
+
 #define GAS_PIN      A0
 #define RELAY_PIN    A1
 #define DHT_PIN      A4
@@ -17,14 +23,12 @@ const byte SHIELD_RST = 49;
 #define RELAY_OFF HIGH
 
 const unsigned long TELEMETRY_INTERVAL_MS = 250;
-const unsigned long RFID_UNLOCK_MS = 5000;
 const unsigned long RFID_COOLDOWN_MS = 3000;
 const unsigned long GAS_EVENT_COOLDOWN_MS = 10000;
 const int GAS_EMERGENCY_RAW = 100;
 const byte GAS_CONFIRMATIONS = 3;
-
-// Use the same value in the Raspberry Pi environment.
-const char SHARED_SECRET[] = "CHANGE_ME_RC522_SECRET";
+// A command must carry n = a telemetry seq from the last 40 frames (~10 s).
+const uint32_t COMMAND_MAX_AGE = 40;
 
 DHT dht(DHT_PIN, DHT_TYPE);
 MFRC522 directReader(DIRECT_SS, DIRECT_RST);
@@ -43,6 +47,8 @@ unsigned long lastTelemetry = 0;
 unsigned long rfidCooldownUntil = 0;
 unsigned long lastGasEvent = 0;
 byte gasLowCount = 0;
+bool commandSeen = false;
+uint32_t lastCommandN = 0;
 
 int latestGas = 0;
 int latestPir = 0;
@@ -51,8 +57,23 @@ float latestHumidity = NAN;
 String latestRfid = "NONE";
 String lastTrigger = "INIT";
 
-char commandLine[128];
-byte commandLength = 0;
+// One line buffer per port. "discard" skips the rest of a line that was too
+// long, so its tail is never glued to the next command. "ready" holds a
+// complete line until loop() runs it.
+struct LineBuffer {
+  const char* port;
+  char text[128];
+  byte length;
+  bool discard;
+  bool ready;
+};
+
+LineBuffer serial1Line = {"Serial1", {0}, 0, false, false};
+LineBuffer usbLine = {"USB", {0}, 0, false, false};
+const char* commandPort = "";
+
+void pumpSerial();
+void writeLine(HardwareSerial& port, const String& text);
 
 bool validReaderVersion(byte version) {
   // 0xB2 is the RC522-compatible clone in the OSOYOO reader.
@@ -116,29 +137,25 @@ uint16_t fnv16Update(uint16_t value, byte data) {
   return (uint16_t)(value * 0x0101);
 }
 
-uint16_t keyedSignature(const String& body) {
+uint16_t keyedSignature(const char* body, size_t length) {
   uint16_t value = 0x811C;
   for (const char* p = SHARED_SECRET; *p; p++) {
     value = fnv16Update(value, (byte)*p);
   }
   value = fnv16Update(value, '|');
-  for (unsigned int i = 0; i < body.length(); i++) {
+  for (size_t i = 0; i < length; i++) {
     value = fnv16Update(value, (byte)body[i]);
   }
   return value;
 }
 
+uint16_t keyedSignature(const String& body) {
+  return keyedSignature(body.c_str(), body.length());
+}
+
 String floatText(float value) {
   if (isnan(value)) return "null";
   return String(value, 1);
-}
-
-void printHex4(uint16_t value) {
-  const char* digits = "0123456789abcdef";
-  Serial1.print(digits[(value >> 12) & 0x0F]);
-  Serial1.print(digits[(value >> 8) & 0x0F]);
-  Serial1.print(digits[(value >> 4) & 0x0F]);
-  Serial1.print(digits[value & 0x0F]);
 }
 
 void sendTelemetry() {
@@ -177,20 +194,8 @@ void sendTelemetry() {
   line += digits[signature & 0x0F];
   line += F("\"}");
 
-  Serial1.println(line);
-  Serial.println(line);
-}
-
-void setRelay(bool unlocked, const char* trigger) {
-  relayUnlocked = unlocked;
-  digitalWrite(RELAY_PIN, unlocked ? RELAY_ON : RELAY_OFF);
-  lastTrigger = trigger;
-  unlockUntil = unlocked ? millis() + RFID_UNLOCK_MS : 0;
-  sendTelemetry();
-  Serial.print(F("RELAY physical state="));
-  Serial.print(unlocked ? F("UNLOCKED") : F("LOCKED"));
-  Serial.print(F(" trigger="));
-  Serial.println(trigger);
+  writeLine(Serial1, line);
+  writeLine(Serial, line);
 }
 
 void unlockFor(unsigned long milliseconds, const char* trigger) {
@@ -234,15 +239,101 @@ long jsonNumber(const char* line, const char* key, long fallback) {
   return text.substring(start).toInt();
 }
 
+// A command is exactly one JSON object: it starts with '{', ends with '}' and
+// has no other braces. If the 64-byte serial buffer overflows, the cut-off
+// start of one command gets glued to the next one (on the real board a
+// LOCKDOWN 1 was executed as an UNLOCK this way); such lines are rejected.
+bool wellFormedCommand(const char* line) {
+  size_t n = strlen(line);
+  if (n < 2 || line[0] != '{' || line[n - 1] != '}') return false;
+  for (size_t i = 1; i < n - 1; i++) {
+    if (line[i] == '{' || line[i] == '}') return false;
+  }
+  return true;
+}
+
+int hexValue(char c) {
+  if (c >= '0' && c <= '9') return c - '0';
+  if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+  return -1;
+}
+
+// Commands from the Pi end with ,"sig":"xxxx"} where xxxx is keyedSignature()
+// of every byte before ,"sig":" — so a command with a lost or changed byte,
+// or one written by someone without the secret, is never executed.
+// "n" is the last telemetry seq the Pi saw: it must be recent and greater
+// than the n of the previous command, so a recorded command cannot be
+// replayed later.
+bool authenticCommand(const char* line) {
+  const char* marker = strstr(line, ",\"sig\":\"");
+  if (marker == nullptr) return false;
+  const char* hex = marker + 8; // after ,"sig":"
+  if (strlen(hex) != 6 || hex[4] != '"' || hex[5] != '}') return false;
+
+  uint16_t received = 0;
+  for (byte i = 0; i < 4; i++) {
+    int digit = hexValue(hex[i]);
+    if (digit < 0) return false;
+    received = (received << 4) | digit;
+  }
+  if (keyedSignature(line, marker - line) != received) return false;
+
+  long n = jsonNumber(line, "n", -1);
+  if (n <= 0) return false;
+  uint32_t un = (uint32_t)n;
+  if (un > telemetrySeq || telemetrySeq - un > COMMAND_MAX_AGE) return false;
+  if (commandSeen && un <= lastCommandN) return false;
+
+  commandSeen = true;
+  lastCommandN = un;
+  return true;
+}
+
+void rejectCommand(const __FlashStringHelper* reason) {
+  Serial.print(F("CMD rejected ("));
+  Serial.print(commandPort);
+  Serial.print(F("): "));
+  Serial.println(reason);
+  lastTrigger = "CMD_REJECTED";
+  sendTelemetry();
+}
+
 void handleCommand(const char* line) {
+  if (!wellFormedCommand(line)) {
+    rejectCommand(F("malformed line"));
+    return;
+  }
+  if (!authenticCommand(line)) {
+    rejectCommand(F("bad signature or stale"));
+    return;
+  }
+
   if (hasCommand(line, "UNLOCK")) {
-    unsigned long milliseconds = (unsigned long)jsonNumber(line, "ms", 5000);
-    if (milliseconds > 60000) milliseconds = 60000;
-    unlockFor(milliseconds, "DASHBOARD_UI");
+    unsigned long milliseconds =
+        (unsigned long)jsonNumber(line, "ms", 5000);
+
+    if (milliseconds > 60000) {
+      milliseconds = 60000;
+    }
+
+    const char* src = "DASHBOARD_UI";
+
+    if (strstr(line, "\"src\":\"RFID_GUARDIAN\"")) {
+      src = "RFID_GUARDIAN";
+    }
+
+    if (strstr(line, "\"src\":\"GAS_EMERGENCY\"")) {
+      src = "GAS_EMERGENCY";
+    }
+
+    unlockFor(milliseconds, src);
+
   } else if (hasCommand(line, "LOCK")) {
     lockNow("DASHBOARD_UI");
+
   } else if (hasCommand(line, "LOCKDOWN")) {
     lockdown = jsonNumber(line, "val", 1) != 0;
+
     if (lockdown) {
       lockNow("LOCKDOWN");
     } else {
@@ -252,19 +343,72 @@ void handleCommand(const char* line) {
   }
 }
 
-void readCommands() {
-  while (Serial1.available()) {
-    char incoming = (char)Serial1.read();
-    if (incoming == '\n') {
-      commandLine[commandLength] = '\0';
-      if (commandLength > 0) handleCommand(commandLine);
-      commandLength = 0;
-    } else if (incoming != '\r' && commandLength < sizeof(commandLine) - 1) {
-      commandLine[commandLength++] = incoming;
-    } else if (commandLength >= sizeof(commandLine) - 1) {
-      commandLength = 0;
+// Moves received bytes into the line buffer without running anything, so it
+// is safe to call while telemetry is being written. The MEGA's receive buffer
+// holds only 64 bytes (under 6 ms at 115200 baud) and a signed UNLOCK is
+// longer, so the ports must be emptied often.
+void pumpPort(Stream& port, LineBuffer& line) {
+  while (!line.ready && port.available()) {
+    char c = (char)port.read();
+    if (c == '\n') {
+      if (line.length > 0 && !line.discard) {
+        line.text[line.length] = '\0';
+        line.ready = true;
+      } else {
+        line.length = 0;
+      }
+      line.discard = false;
+    } else if (line.discard || c == '\r') {
+      // skip
+    } else if (line.length < sizeof(line.text) - 1) {
+      line.text[line.length++] = c;
+    } else {
+      line.length = 0;
+      line.discard = true; // line too long: drop it up to its newline
     }
   }
+}
+
+void pumpSerial() {
+  pumpPort(Serial1, serial1Line);
+  pumpPort(Serial, usbLine);
+}
+
+void runLine(LineBuffer& line) {
+  if (!line.ready) return;
+  char command[sizeof(line.text)];
+  memcpy(command, line.text, line.length + 1);
+  line.length = 0;
+  line.ready = false;
+  commandPort = line.port;
+  handleCommand(command); // the buffer keeps filling while it replies
+}
+
+void readCommands() {
+  pumpSerial();
+  runLine(usbLine);
+  runLine(serial1Line);
+}
+
+// Writes one line, still emptying the receive buffers while the transmit
+// buffer is full (a telemetry line blocks for ~17 ms per port otherwise).
+void writeLine(HardwareSerial& port, const String& text) {
+  for (unsigned int i = 0; i < text.length(); i++) {
+    while (port.availableForWrite() == 0) pumpSerial();
+    port.write(text[i]);
+  }
+  while (port.availableForWrite() < 2) pumpSerial();
+  port.write('\r');
+  port.write('\n');
+}
+
+// Waits while emptying the serial buffers, so incoming commands are read
+// every millisecond instead of once per loop.
+void pollFor(unsigned long ms) {
+  unsigned long start = millis();
+  do {
+    readCommands();
+  } while (millis() - start < ms);
 }
 
 void checkRfid() {
@@ -290,6 +434,9 @@ void checkRfid() {
 
   lastTrigger = lockdown ? "RFID_BLOCKED" : "RFID_DETECTED";
   sendTelemetry();
+
+  latestRfid = "NONE";
+
   Serial.println(F("RFID detected; relay remains under Raspberry Pi control"));
 
   reader->PICC_HaltA();
@@ -317,6 +464,9 @@ void checkGasEmergency() {
 void setup() {
   Serial.begin(115200);
   Serial1.begin(115200);
+  // Keep RX1 (D19) high when nothing drives it: a floating pin picks up
+  // noise (e.g. from the relay) that arrives as garbage lines.
+  pinMode(19, INPUT_PULLUP);
   dht.begin();
 
   pinMode(GAS_PIN, INPUT);
@@ -328,10 +478,10 @@ void setup() {
   prepareRfidPins();
   initializeRfid();
 
-  Serial.println(F("=== FULL SENSOR LINK: MEGA / COM8 ==="));
-  Serial.println(F("Telemetry: Serial1 TX1=D18 RX1=D19 at 115200 baud"));
+  Serial.println(F("=== FULL SENSOR LINK: MEGA ==="));
+  Serial.println(F("Telemetry + commands: USB Serial and Serial1 (TX1=D18 RX1=D19), 115200 baud"));
   Serial.println(F("GAS=A0 RELAY=A1 PIR=A3 DHT11=A4"));
-  Serial.println(F("Relay starts LOCKED. RFID and dashboard unlock for 5 seconds."));
+  Serial.println(F("Relay starts LOCKED. The Raspberry Pi decides every unlock."));
   sendTelemetry();
 }
 
@@ -341,12 +491,13 @@ void loop() {
   int gasSum = 0;
   for (byte i = 0; i < 8; i++) {
     gasSum += analogRead(GAS_PIN);
-    delay(2);
+    pollFor(2);
   }
   latestGas = gasSum / 8;
   latestPir = digitalRead(PIR_PIN);
   latestHumidity = dht.readHumidity();
   latestTemperature = dht.readTemperature();
+  readCommands();
 
   checkRfid();
   checkGasEmergency();
@@ -361,6 +512,5 @@ void loop() {
     sendTelemetry();
   }
 
-  delay(25);
+  pollFor(25);
 }
-
