@@ -1,0 +1,108 @@
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"errors"
+	"os"
+	"testing"
+)
+
+// Frames captured from the real Arduino MEGA sketch.
+func realFrames(t *testing.T) [][]byte {
+	f, err := os.Open("testdata/arduino_frames.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	var out [][]byte
+	sc := bufio.NewScanner(f)
+	for sc.Scan() {
+		out = append(out, append([]byte(nil), sc.Bytes()...))
+	}
+	return out
+}
+
+func TestRealFramesVerifyWithXor8(t *testing.T) {
+	v, _ := NewVerifier("xor8", "3c")
+	valid := 0
+	for _, line := range realFrames(t) {
+		fr, payload, err := ParseFrame(line)
+		if err != nil {
+			continue // the capture starts mid-line
+		}
+		if !v.Verify(payload, fr.Sig) {
+			t.Errorf("real frame failed verification: %s", line)
+		}
+		valid++
+	}
+	if valid < 10 {
+		t.Fatalf("only %d valid frames", valid)
+	}
+}
+
+func TestTamperedFrameRejected(t *testing.T) {
+	v, _ := NewVerifier("xor8", "3c")
+	for _, line := range realFrames(t)[1:] {
+		forged := bytes.Replace(line, []byte(`"relay":0`), []byte(`"relay":1`), 1)
+		fr, payload, err := ParseFrame(forged)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if v.Verify(payload, fr.Sig) {
+			t.Errorf("forged frame accepted: %s", forged)
+		}
+	}
+}
+
+func TestParseFrameRejectsTrailingData(t *testing.T) {
+	line := []byte(`{"seq":1,"pir":0,"t":null,"h":null,"gas":0,"rfid":"NONE","relay":0,"trigger":"INIT","lockdown":0,"sig":"9d22","relay":1}`)
+	if _, _, err := ParseFrame(line); !errors.Is(err, errMalformed) {
+		t.Fatalf("want errMalformed, got %v", err)
+	}
+	if _, _, err := ParseFrame([]byte("RFID VALID: OSOYOO shield")); !errors.Is(err, errNotFrame) {
+		t.Fatalf("banner: want errNotFrame, got %v", err)
+	}
+}
+
+func TestNullSensorValues(t *testing.T) {
+	fr, _, err := ParseFrame([]byte(`{"seq":1,"pir":0,"t":null,"h":null,"gas":0,"rfid":"NONE","relay":0,"trigger":"INIT","lockdown":0,"sig":"9d22"}`))
+	if err != nil || fr.Temp != nil || fr.Hum != nil {
+		t.Fatalf("got %+v, %v", fr, err)
+	}
+}
+
+func TestCommandEncoding(t *testing.T) {
+	cases := map[string]Command{
+		`{"cmd":"UNLOCK","ms":5000}`: CmdUnlock(5000),
+		`{"cmd":"LOCK"}`:             CmdLock(),
+		`{"cmd":"LOCKDOWN","val":1}`: CmdLockdown(true),
+		`{"cmd":"LOCKDOWN","val":0}`: CmdLockdown(false),
+	}
+	for want, c := range cases {
+		if got := string(bytes.TrimSpace(c.Encode())); got != want {
+			t.Errorf("got %s want %s", got, want)
+		}
+	}
+}
+
+func TestEncodeFrameRoundTrip(t *testing.T) {
+	for _, mode := range []string{"xor8", "hmac"} {
+		key := map[string]string{"xor8": "3c", "hmac": "a-long-shared-secret"}[mode]
+		v, _ := NewVerifier(mode, key)
+		tc := 22.5
+		line := EncodeFrame(Telemetry{Seq: 7, Temp: &tc, RFID: "NONE", Trigger: "INIT"}, v)
+		fr, payload, err := ParseFrame(line)
+		if err != nil || !v.Verify(payload, fr.Sig) || *fr.Temp != 22.5 {
+			t.Fatalf("%s: round trip failed: %s %v", mode, line, err)
+		}
+	}
+}
+
+func TestNormalizeTag(t *testing.T) {
+	for in, want := range map[string]string{"de:ad be-ef": "DEADBEEF", "NONE": "NONE", "": "NONE", " a1b2 ": "A1B2"} {
+		if got := NormalizeTag(in); got != want {
+			t.Errorf("%q: got %q want %q", in, got, want)
+		}
+	}
+}
