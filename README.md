@@ -75,8 +75,8 @@ runs camera intruder detection, simulates the appliances and serves the touchscr
 
 | File | What it does |
 |---|---|
-| `protocol.go` | Telemetry parsing, signature check (`xor8` / `hmac`), command encoding |
-| `link.go` | Serial port (raw 115200 8N1), auto-reconnect |
+| `protocol.go` | Telemetry parsing, signature check (`fnv16` / `hmac`), signed command encoding |
+| `link.go` | Serial port (raw 115200 8N1), auto-reconnect, commands queued ≥ 100 ms apart |
 | `home.go` | The brain: anti-replay, relay audit log, RFID access, lockdown, gas, intruder fusion, PIN |
 | `camera.go` | `rpicam-vid` MJPEG → live view + motion detection + snapshots |
 | `appliances.go` | Mock lights / AC / heating / ventilation, simulated against the real temperature |
@@ -88,7 +88,7 @@ runs camera intruder detection, simulates the appliances and serves the touchscr
 
 ```bash
 go build -o bin/smarthome .
-SMARTHOME_PIN=4321 SMARTHOME_SIG_KEY='<SHARED_SECRET from the sketch>' ./bin/smarthome   # real Arduino on /dev/ttyACM*
+SMARTHOME_PIN=4321 SMARTHOME_SIG_KEY='<SHARED_SECRET from secret.h>' ./bin/smarthome   # real Arduino on /dev/ttyACM*
 SMARTHOME_PIN=4321 ./bin/smarthome -sim         # no hardware: simulated Arduino
 ```
 
@@ -112,6 +112,8 @@ In `-sim` mode the Security tab has buttons to scan demo tags, trigger PIR and a
 ## Security design
 
 * **Anti-spoofing**: `sig` is the sketch's `keyedSignature()` (16-bit, keyed with `SHARED_SECRET`) over the values joined with `|`; the hub recomputes it with `SMARTHOME_SIG_KEY` (`-sig fnv16`). `sig` must be the last field. Verified against frames captured from the real board.
+* **Signed commands (Pi → Arduino)**: every command ends with `,"sig":"xxxx"}`, the same `keyedSignature()` over every byte before `,"sig":"`, plus `"n"` = the last telemetry `seq` the Pi saw. The sketch runs a command only if the signature matches, `n` is from its last 40 frames (~10 s) and `n` is greater than the previous command's. A lost byte, a forged command or a replayed recording is rejected and reported as trigger `CMD_REJECTED` (logged by the hub).
+* **Serial buffer**: the MEGA's receive buffer is 64 bytes (under 6 ms at 115200 baud) and a signed `UNLOCK` is longer. The hub writes commands at least 100 ms apart; the sketch empties the ports every millisecond, also while it writes telemetry, and drops overlong or malformed lines. An `UNLOCK`/`LOCK` not confirmed within 600 ms is sent once more (fresh `n` and signature), for the rare line lost while the DHT11 is read.
 * **Anti-replay**: `seq` must increase. A reset is accepted only as a real reboot (seq ≤ 3 after a silent gap ≥ 0.8 s) or when the port is reopened.
 * **The dashboard never assumes**: buttons only send commands; the state shown is always what the Arduino reports. Unconfirmed commands are logged after 3 s.
 * **Every relay activation is logged** with time, `trigger`, who asked for it (dashboard / RFID user) and latency.
@@ -135,57 +137,18 @@ Start with `-addr 0.0.0.0:8080` and send the token from `data/api_token`.
 | POST | `/api/appliances/{id}` | `{"on":true,"level":60,"target":22.5,"mode":"cool"}` |
 | GET | `/api/camera.mjpg`, `/api/camera.jpg`, `/api/snapshots/{name}` | camera |
 
-## Notes for the Arduino team (sketch_dec9a.ino)
+## Arduino sketch (sketch_dec9a.ino)
 
-The hub matches the sketch as it is. Three small changes would make it complete:
+* **Secret:** `SHARED_SECRET` lives in `secret.h`, which git ignores. Copy `secret.h.example` to `secret.h` next to the
+  sketch (same folder in the Arduino IDE), set your own value, and put the same value in `SMARTHOME_SIG_KEY` on the Pi
+  (for example in `mise.local.toml`, also ignored). Never commit the real secret.
+* **Commands** are read from USB (`Serial`) and `Serial1`. Only signed, fresh commands are executed (see Security design);
+  the sketch reports `src` (`RFID_GUARDIAN`, `GAS_EMERGENCY`, otherwise `DASHBOARD_UI`) as the trigger of an unlock.
+* **RFID**: the tag is reported once (`latestRfid` goes back to `NONE` right after), so the same tag tapped twice counts twice.
+* The sketch and the hub must be updated together: a hub that signs commands needs a sketch that checks them, and the
+  other way round.
 
-1. **Read commands from USB too.** `readCommands()` only reads `Serial1` (D18/D19), but the Pi is connected over USB
-   (`Serial`), so `UNLOCK` / `LOCK` / `LOCKDOWN` from the Pi are ignored today. Replace `readCommands()` with:
-
-   ```cpp
-   char usbLine[128];
-   byte usbLength = 0;
-
-   void readPort(Stream& port, char* buf, byte& len) {
-     while (port.available()) {
-       char c = (char)port.read();
-       if (c == '\n') {
-         buf[len] = '\0';
-         if (len > 0) handleCommand(buf);
-         len = 0;
-       } else if (c != '\r' && len < 127) {
-         buf[len++] = c;
-       } else if (len >= 127) {
-         len = 0;
-       }
-     }
-   }
-
-   void readCommands() {
-     readPort(Serial1, commandLine, commandLength);
-     readPort(Serial, usbLine, usbLength);
-   }
-   ```
-
-2. **Report who asked for the unlock.** The Pi sends `{"cmd":"UNLOCK","ms":5000,"src":"RFID_GUARDIAN"}` (or `GAS_EMERGENCY`,
-   `DASHBOARD_UI`). The sketch ignores `src` and always reports `DASHBOARD_UI`. The hub logs the real source anyway, but
-   for the relay to report it itself, in `handleCommand()` use:
-
-   ```cpp
-   const char* src = "DASHBOARD_UI";
-   if (strstr(line, "\"src\":\"RFID_GUARDIAN\"")) src = "RFID_GUARDIAN";
-   if (strstr(line, "\"src\":\"GAS_EMERGENCY\"")) src = "GAS_EMERGENCY";
-   unlockFor(milliseconds, src);
-   ```
-
-3. **Clear the tag after reporting it.** `latestRfid` keeps the last tag forever, so the same unknown tag tapped twice
-   in a row is indistinguishable from one tap (the counter for "3 unknown tags → lockdown" misses it). In `checkRfid()`,
-   right after `sendTelemetry();` add `latestRfid = "NONE";`.
-
-**Secret:** `SHARED_SECRET` is still `CHANGE_ME_RC522_SECRET` and it is committed to the repo. Change it before the demo,
-flash the sketch, and start the hub with the same value in `SMARTHOME_SIG_KEY` (don't commit the real one).
-
-**Strength:** the 16-bit `keyedSignature()` is good for showing the idea, not for real security: its internal state is
+**Strength:** the 16-bit `keyedSignature()` (telemetry and commands) is good for showing the idea, not for real security: its internal state is
 only 16 bits, so someone who records one frame can find it and sign anything. For a real product use a MAC such as
 HMAC-SHA256 (Arduino library "Crypto" by rweather). The hub already supports `-sig hmac` (first 2 bytes of
 HMAC-SHA256 over the same `|`-joined body).

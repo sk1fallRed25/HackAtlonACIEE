@@ -42,7 +42,7 @@ func main() {
 
 	key := os.Getenv("SMARTHOME_SIG_KEY")
 	if key == "" && *sigMode == "fnv16" {
-		key = "CHANGE_ME_RC522_SECRET" // the sketch's default SHARED_SECRET
+		key = "CHANGE_ME_RC522_SECRET" // the default in secret.h.example
 		log.Printf("WARNING: SMARTHOME_SIG_KEY not set, using the sketch's default secret")
 	}
 	verifier, err := NewVerifier(*sigMode, key)
@@ -109,7 +109,7 @@ func main() {
 	} else {
 		dial = SerialDialer(*serialPort, *baud)
 	}
-	link = NewLink(dial, home.HandleLine, home.OnConnect)
+	link = NewLink(dial, verifier, home.LastSeq, home.HandleLine, home.OnConnect)
 
 	if cam != nil {
 		cam.SetMotionHandler(home.OnCameraMotion)
