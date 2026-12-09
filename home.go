@@ -50,7 +50,6 @@ type Home struct {
 	lastTag   string
 	tagSeenAt map[string]time.Time
 	lastScan  *Scan
-	fallback  *Scan // granted scan waiting to see if the Arduino unlocks by itself
 	denials   []time.Time
 	enroll    *Enroll
 
@@ -67,7 +66,10 @@ type Home struct {
 	motionWarnAt  time.Time
 	intruder      *Intrusion
 	gasEmergency  bool
-	gasHigh       bool
+	gasStart      time.Time // emergency start (or last GAS_EMERGENCY report)
+	gasUnlockAt   time.Time // last evacuation UNLOCK sent
+	gasLow        int       // consecutive frames below the alarm level
+	gasOK         int       // consecutive frames above it
 	banner        *Banner
 	pinFails      int
 	pinBlockUntil time.Time
@@ -76,7 +78,7 @@ type Home struct {
 type HomeConfig struct {
 	UnlockMs      int
 	ExitDelay     time.Duration
-	GasThreshold  int    // 0 = rely on the Arduino's GAS_EMERGENCY trigger only
+	GasAlarmBelow int    // raw gas value below which gas is present (sketch: GAS_EMERGENCY_RAW = 100); 0 = trigger only
 	RFIDAuthority string // "pi": the hub's user list is the authority
 	PINHash       [32]byte
 }
@@ -220,11 +222,25 @@ func (h *Home) handle(raw []byte, origin string) string {
 func (h *Home) process(prev Telemetry, had bool, t Telemetry, now time.Time) {
 	h.appl.SetTemperature(t.Temp)
 
-	// RFID: react on the edge (tag appears) so a tag held on the reader counts once.
-	if t.RFID != "NONE" && t.RFID != h.lastTag {
+	triggerEdge := had && t.Trigger != prev.Trigger
+
+	// RFID: the sketch keeps the last tag in "rfid" and announces each read
+	// with trigger RFID_DETECTED / RFID_BLOCKED. A scan is a new tag value or
+	// a fresh RFID trigger.
+	rfidTrigger := t.Trigger == TriggerRFIDDetected || t.Trigger == TriggerRFIDBlocked
+	if t.RFID != "NONE" && (t.RFID != h.lastTag || (triggerEdge && rfidTrigger)) {
 		h.onScan(t.RFID, now)
 	}
 	h.lastTag = t.RFID
+
+	if triggerEdge {
+		switch t.Trigger {
+		case TriggerLockdownReject:
+			h.events.Add(LevelWarn, "door", "Arduino refused UNLOCK: lockdown is active", map[string]any{"seq": t.Seq})
+		case TriggerRFIDReadFailed:
+			h.events.Add(LevelInfo, "access", "RFID read failed — tap the tag again", nil)
+		}
+	}
 
 	if !had || prev.Relay != t.Relay || (t.Relay == 1 && prev.Trigger != t.Trigger) {
 		h.onRelay(had, t, now)
@@ -237,25 +253,7 @@ func (h *Home) process(prev Telemetry, had bool, t Telemetry, now time.Time) {
 		h.events.Add(LevelInfo, "security", "Lockdown "+state+" (confirmed by Arduino)", map[string]any{"seq": t.Seq})
 	}
 
-	// Gas: the Arduino's own GAS_EMERGENCY decision, plus an optional Pi threshold.
-	if h.cfg.GasThreshold > 0 {
-		if t.Gas >= h.cfg.GasThreshold {
-			h.gasHigh = true
-		} else if t.Gas < h.cfg.GasThreshold-50 {
-			h.gasHigh = false
-		}
-	}
-	gas := (t.Trigger == TriggerGasEmergency && t.Relay == 1) || h.gasHigh
-	if gas != h.gasEmergency {
-		h.gasEmergency = gas
-		h.appl.GasEmergency(gas)
-		if gas {
-			e := h.events.Add(LevelAlert, "gas", fmt.Sprintf("GAS EMERGENCY — gas level %d. Heating cut, ventilation at maximum, door kept unlocked for evacuation", t.Gas), map[string]any{"gas": t.Gas})
-			h.banner = &Banner{Level: LevelAlert, Kind: "gas", Msg: "Gas leak detected — leave the house", At: e.Time}
-		} else {
-			h.events.Add(LevelInfo, "gas", "Gas level back to normal", map[string]any{"gas": t.Gas})
-		}
-	}
+	h.checkGas(t, triggerEdge && t.Trigger == TriggerGasEmergency, now)
 
 	if t.PIR == 1 {
 		h.pirAt = now
@@ -263,10 +261,61 @@ func (h *Home) process(prev Telemetry, had bool, t Telemetry, now time.Time) {
 	h.evaluateIntrusion(now)
 }
 
+// checkGas: the sketch's gas sensor reads ~1017 in clean air and drops below
+// GAS_EMERGENCY_RAW (100) when gas is present. The sketch then reports
+// trigger GAS_EMERGENCY but leaves the relay to the Pi, so the hub declares
+// the emergency and opens the door for evacuation.
+func (h *Home) checkGas(t Telemetry, reported bool, now time.Time) {
+	if h.cfg.GasAlarmBelow > 0 && t.Gas < h.cfg.GasAlarmBelow {
+		h.gasLow, h.gasOK = h.gasLow+1, 0
+	} else {
+		h.gasLow, h.gasOK = 0, h.gasOK+1
+	}
+	if !h.gasEmergency {
+		if reported || h.gasLow >= 3 {
+			h.startGas(t, now)
+		}
+		return
+	}
+	if reported {
+		h.gasStart = now
+	}
+	calm, minDur := h.gasOK >= 20, 15*time.Second // ~5 s of clean readings
+	if h.cfg.GasAlarmBelow == 0 {
+		calm, minDur = true, time.Minute
+	}
+	if calm && now.Sub(h.gasStart) > minDur {
+		h.gasEmergency = false
+		h.appl.GasEmergency(false)
+		h.events.Add(LevelInfo, "gas", "Gas level back to normal — heating unblocked", map[string]any{"gas": t.Gas})
+	}
+}
+
+func (h *Home) startGas(t Telemetry, now time.Time) {
+	h.gasEmergency, h.gasStart = true, now
+	h.appl.GasEmergency(true)
+	e := h.events.Add(LevelAlert, "gas", fmt.Sprintf("GAS EMERGENCY (sensor %d) — heating cut, ventilation at maximum, door unlocked for evacuation", t.Gas), map[string]any{"gas": t.Gas})
+	h.banner = &Banner{Level: LevelAlert, Kind: "gas", Msg: "Gas leak detected — leave the house", At: e.Time}
+	if h.lockdownActive() {
+		// The sketch refuses UNLOCK during lockdown: lift it first.
+		h.wantLockdown, h.lockdownSync, h.lockdownTries, h.lockdownSent = false, true, 0, now
+		h.sendLocked(CmdLockdown(false))
+		h.events.Add(LevelWarn, "security", "Lockdown lifted for the evacuation", nil)
+	}
+	h.evacuate(now)
+}
+
+// evacuate keeps the door open (the sketch caps one UNLOCK at 60 s).
+func (h *Home) evacuate(now time.Time) {
+	h.gasUnlockAt = now
+	h.pending = &Pending{Cmd: "UNLOCK", Source: TriggerGasEmergency, User: "evacuation", At: now, Sent: true}
+	h.sendLocked(CmdUnlock(60000, TriggerGasEmergency))
+}
+
 func (h *Home) onRelay(had bool, t Telemetry, now time.Time) {
 	if t.Relay == 0 {
 		if had {
-			h.events.Add(LevelInfo, "door", "Door LOCKED (relay 0)", map[string]any{"relay": 0, "trigger": t.Trigger, "seq": t.Seq})
+			h.events.Add(LevelInfo, "door", "Door LOCKED (relay 0) — "+t.Trigger, map[string]any{"relay": 0, "trigger": t.Trigger, "seq": t.Seq})
 		}
 		if h.pending != nil && h.pending.Cmd == "LOCK" {
 			h.pending = nil
@@ -275,9 +324,9 @@ func (h *Home) onRelay(had bool, t Telemetry, now time.Time) {
 	}
 
 	data := map[string]any{"relay": 1, "trigger": t.Trigger, "seq": t.Seq}
-	who := ""
+	who, source := "", t.Trigger
 	if p := h.pending; p != nil && p.Cmd == "UNLOCK" && now.Sub(p.At) < 6*time.Second {
-		who = p.User
+		who, source = p.User, p.Source
 		data["requested_by"] = p.Source
 		data["latency_ms"] = now.Sub(p.At).Milliseconds()
 		h.pending = nil
@@ -291,17 +340,22 @@ func (h *Home) onRelay(had bool, t Telemetry, now time.Time) {
 	if who != "" {
 		data["user"] = who
 	}
-	msg := "Door UNLOCKED (relay 1) — trigger " + t.Trigger
+	// Source = who asked (hub's record); the Arduino's own trigger is shown
+	// when it differs (the current sketch reports DASHBOARD_UI for every UNLOCK).
+	msg := "Door UNLOCKED (relay 1) — " + source
 	if who != "" {
 		msg += " · " + who
 	}
+	if source != t.Trigger {
+		msg += " (Arduino trigger " + t.Trigger + ")"
+	}
 	level := LevelInfo
-	if t.Trigger == TriggerGasEmergency {
+	if source == TriggerGasEmergency {
 		level = LevelAlert
 	}
 	h.events.Add(level, "door", msg, data)
 
-	if t.Trigger == TriggerGasEmergency {
+	if h.gasEmergency || source == TriggerGasEmergency {
 		return // never fight an evacuation
 	}
 	// Guardian: the hub's user list is the authority for RFID access.
@@ -335,6 +389,7 @@ func (h *Home) onScan(tag string, now time.Time) {
 		}
 		h.lastScan = &Scan{Tag: tag, Name: u.Name, Granted: true, At: now}
 		h.events.Add(LevelInfo, "user", fmt.Sprintf("Registered RFID tag %s for %s", maskTag(tag), u.Name), map[string]any{"user": u.Name})
+		h.rearmRFID()
 		return
 	}
 
@@ -350,15 +405,19 @@ func (h *Home) onScan(tag string, now time.Time) {
 		if h.mode == "AWAY" {
 			h.setMode("HOME", u.Name+" (RFID)")
 		}
-		// Attribute the coming relay activation to this user. If the Arduino
-		// does not unlock on its own within 800 ms, the hub sends UNLOCK.
-		h.pending = &Pending{Cmd: "UNLOCK", Source: TriggerRFID, User: u.Name, At: now}
-		h.fallback = scan
+		// The sketch leaves the relay to the Pi: the hub opens the door.
+		if h.tele.Relay == 0 {
+			h.pending = &Pending{Cmd: "UNLOCK", Source: TriggerRFID, User: u.Name, At: now, Sent: true}
+			h.sendLocked(CmdUnlock(h.cfg.UnlockMs, TriggerRFID))
+		}
 	case known && u.Enabled:
 		h.alert("access", "Access denied for "+u.Name+": system is in LOCKDOWN", "")
+		h.rearmRFID()
 	case known:
 		h.events.Add(LevelWarn, "access", "Access denied: tag of "+u.Name+" is disabled", data)
+		h.rearmRFID()
 	default:
+		h.rearmRFID()
 		snap := h.cam.Snapshot("unknown-tag")
 		h.events.AddEvent(Event{Level: LevelWarn, Kind: "access", Msg: "Unknown RFID tag " + maskTag(tag) + " — access denied", Data: data, Snapshot: snap})
 		h.denials = append(h.denials, now)
@@ -373,6 +432,16 @@ func (h *Home) onScan(tag string, now time.Time) {
 			h.denials = nil
 			h.engageLockdown("3 unknown RFID tags within one minute", snap)
 		}
+	}
+}
+
+// rearmRFID: the sketch keeps the last tag and trigger RFID_DETECTED until
+// something else happens, so a second tap of the same tag would look exactly
+// like the first. LOCK while the relay is already locked changes nothing
+// physically but resets the trigger, so the next tap is seen.
+func (h *Home) rearmRFID() {
+	if h.haveTele && h.tele.Relay == 0 {
+		h.sendLocked(CmdLock())
 	}
 }
 
@@ -430,12 +499,10 @@ func (h *Home) Tick(now time.Time) {
 		}
 		h.events.Add(level, "link", "Arduino telemetry lost (no valid frame for 2 s)", nil)
 	}
-	if f := h.fallback; f != nil && now.Sub(f.At) > 800*time.Millisecond {
-		h.fallback = nil
-		if h.online && h.tele.Relay == 0 && !h.lockdownActive() {
-			h.pending = &Pending{Cmd: "UNLOCK", Source: TriggerRFID, User: f.Name, At: now, Sent: true}
-			h.sendLocked(CmdUnlock(h.cfg.UnlockMs))
-		}
+	// Keep the door open while the gas emergency lasts.
+	if h.gasEmergency && h.online && (now.Sub(h.gasUnlockAt) > 50*time.Second ||
+		(h.tele.Relay == 0 && h.pending == nil && now.Sub(h.gasUnlockAt) > 5*time.Second)) {
+		h.evacuate(now)
 		changed = true
 	}
 	if p := h.pending; p != nil && now.Sub(p.At) > 3*time.Second {
@@ -500,12 +567,16 @@ func (h *Home) lockdownActive() bool {
 }
 
 func (h *Home) engageLockdown(reason, snap string) {
+	if h.gasEmergency {
+		h.events.Add(LevelWarn, "security", "Lockdown not engaged ("+reason+"): gas evacuation in progress", nil)
+		return
+	}
 	if !h.wantLockdown {
 		h.events.AddEvent(Event{Level: LevelAlert, Kind: "security", Msg: "LOCKDOWN requested: " + reason, Snapshot: snap})
 	}
 	h.wantLockdown, h.lockdownSync, h.lockdownTries, h.lockdownSent = true, true, 0, time.Now()
 	h.sendLocked(CmdLockdown(true))
-	if h.haveTele && h.tele.Relay == 1 && h.tele.Trigger != TriggerGasEmergency {
+	if h.haveTele && h.tele.Relay == 1 {
 		h.sendLocked(CmdLock())
 	}
 }
@@ -572,7 +643,7 @@ func (h *Home) UnlockDoor(by string, ms int) error {
 		case ms < 1000 || ms > 15000:
 			return errors.New("ms must be 1000-15000")
 		}
-		if err := h.send(CmdUnlock(ms)); err != nil {
+		if err := h.send(CmdUnlock(ms, TriggerDashboard)); err != nil {
 			return err
 		}
 		h.pending = &Pending{Cmd: "UNLOCK", Source: TriggerDashboard, User: by, At: time.Now(), Sent: true}
@@ -720,11 +791,12 @@ func (h *Home) SecurityTest(kind string) (string, error) {
 		// cannot produce a valid signature without the key.
 		t.Seq, t.Relay, t.Trigger = seq+1, 1-t.Relay, TriggerDashboard
 		k := make([]byte, 16)
-		_, _ = rand.Read(k)
-		frame = EncodeFrame(t, hmacVerifier{key: k})
-		for i := 0; i < 256 && h.verify.Verify(bytes.SplitN(frame, sigMarker, 2)[0], t.Sig); i++ {
+		for i := 0; i < 256; i++ {
 			_, _ = rand.Read(k)
 			frame = EncodeFrame(t, hmacVerifier{key: k})
+			if ft, body, err := ParseFrame(frame); err == nil && !h.verify.Verify(body, ft.Sig) {
+				break
+			}
 		}
 	default:
 		return "", errors.New("kind must be replay or spoof")
@@ -768,6 +840,7 @@ type SensorView struct {
 	Hum      *float64 `json:"h"`
 	Gas      int      `json:"gas"`
 	GasLevel string   `json:"gas_level"`
+	GasBelow int      `json:"gas_alarm_below"`
 	PIR      int      `json:"pir"`
 	RFID     string   `json:"rfid"`
 }
@@ -818,7 +891,7 @@ func (h *Home) State() State {
 		if rfid != "NONE" {
 			rfid = maskTag(rfid)
 		}
-		s.Sensors = &SensorView{Temp: t.Temp, Hum: t.Hum, Gas: t.Gas, GasLevel: lvl, PIR: t.PIR, RFID: rfid}
+		s.Sensors = &SensorView{Temp: t.Temp, Hum: t.Hum, Gas: t.Gas, GasLevel: lvl, GasBelow: h.cfg.GasAlarmBelow, PIR: t.PIR, RFID: rfid}
 		s.Door = DoorView{Known: true, Relay: t.Relay, Trigger: t.Trigger, Lockdown: t.Lockdown}
 	}
 	s.Door.WantLockdown = h.wantLockdown

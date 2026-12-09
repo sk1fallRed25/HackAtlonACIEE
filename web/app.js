@@ -199,11 +199,11 @@ function renderSensors(s) {
   if (!x) return;
   setText('s-temp', x.t == null ? '—' : x.t.toFixed(1) + '°C');
   setText('s-hum', x.h == null ? '—' : x.h.toFixed(0) + '%');
-  setText('s-gas', String(x.gas));
-  const bar = $('s-gas-bar');
-  bar.style.width = Math.min(100, (x.gas / 1023) * 100) + '%';
-  bar.style.background = x.gas_level === 'emergency' ? 'var(--bad)' : x.gas > 600 ? 'var(--warn)' : 'var(--ok)';
-  $('gas-tile').classList.toggle('alarm', x.gas_level === 'emergency');
+  // MQ module: ~1017 in clean air, drops below the alarm level with gas.
+  const leak = x.gas_level === 'emergency';
+  setText('s-gas', leak ? 'GAS!' : 'OK');
+  setText('s-gas-sub', `sensor ${x.gas}` + (x.gas_alarm_below ? ` · alarm < ${x.gas_alarm_below}` : ''));
+  $('gas-tile').classList.toggle('alarm', leak);
   const pirNow = x.pir === 1;
   const camNow = s.camera.motion;
   setText('s-motion', pirNow || camNow ? 'MOTION' : 'clear');

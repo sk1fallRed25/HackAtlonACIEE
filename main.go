@@ -26,11 +26,10 @@ func main() {
 		baud       = flag.Int("baud", 115200, "serial baud rate")
 		sim        = flag.Bool("sim", false, "simulate the Arduino (no hardware needed)")
 		dataDir    = flag.String("data", "data", "directory for users, event log and snapshots")
-		sigMode    = flag.String("sig", "xor8", "telemetry signature check: xor8, hmac or none")
-		sigKey     = flag.String("sig-key", "3c", "xor8: one hex byte; hmac: use the SMARTHOME_SIG_KEY env var instead")
+		sigMode    = flag.String("sig", "fnv16", "telemetry signature check: fnv16 (sketch_dec9a.ino), hmac or none; secret in SMARTHOME_SIG_KEY")
 		unlockMs   = flag.Int("unlock-ms", 5000, "how long UNLOCK keeps the door open")
 		exitDelay  = flag.Duration("exit-delay", 15*time.Second, "time to leave after arming AWAY mode")
-		gasThresh  = flag.Int("gas-threshold", 0, "raw gas value that triggers a Pi-side gas alert (0 = only the Arduino's GAS_EMERGENCY)")
+		gasBelow   = flag.Int("gas-alarm-below", 100, "raw gas reading below which gas is present (matches GAS_EMERGENCY_RAW in the sketch; 0 = only the GAS_EMERGENCY trigger)")
 		rfidAuth   = flag.String("rfid-authority", "pi", `"pi": the hub's user list decides and re-locks unknown tags; "arduino": trust the sketch`)
 		camOn      = flag.Bool("camera", true, "enable the Pi camera (live view + motion detection)")
 		camW       = flag.Int("cam-width", 640, "camera width")
@@ -41,9 +40,10 @@ func main() {
 	flag.Parse()
 	log.SetFlags(log.Ltime | log.Lmicroseconds)
 
-	key := *sigKey
-	if *sigMode == "hmac" {
-		key = os.Getenv("SMARTHOME_SIG_KEY")
+	key := os.Getenv("SMARTHOME_SIG_KEY")
+	if key == "" && *sigMode == "fnv16" {
+		key = "CHANGE_ME_RC522_SECRET" // the sketch's default SHARED_SECRET
+		log.Printf("WARNING: SMARTHOME_SIG_KEY not set, using the sketch's default secret")
 	}
 	verifier, err := NewVerifier(*sigMode, key)
 	if err != nil {
@@ -96,17 +96,14 @@ func main() {
 	var link *Link
 	send := func(c Command) error { return link.Send(c) }
 	home := NewHome(HomeConfig{
-		UnlockMs: *unlockMs, ExitDelay: *exitDelay, GasThreshold: *gasThresh,
+		UnlockMs: *unlockMs, ExitDelay: *exitDelay, GasAlarmBelow: *gasBelow,
 		RFIDAuthority: *rfidAuth, PINHash: HashPIN(pin),
 	}, verifier, users, events, NewAppliances(), cam, send, notify)
 
 	var simA *SimArduino
 	var dial Dialer
 	if *sim {
-		simA = NewSimArduino(verifier, func(tag string) bool {
-			u, ok := users.ByTag(tag)
-			return ok && u.Enabled
-		})
+		simA = NewSimArduino(verifier)
 		dial = simA.Dial(ctx)
 		log.Printf("running with the SIMULATED Arduino")
 	} else {
