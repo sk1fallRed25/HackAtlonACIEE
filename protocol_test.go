@@ -23,8 +23,9 @@ func realFrames(t *testing.T) [][]byte {
 	return out
 }
 
-func TestRealFramesVerifyWithXor8(t *testing.T) {
-	v, _ := NewVerifier("xor8", "3c")
+// The frames were signed by sketch_dec9a.ino with its default SHARED_SECRET.
+func TestRealFramesVerifyWithSketchSignature(t *testing.T) {
+	v, _ := NewVerifier("fnv16", "CHANGE_ME_RC522_SECRET")
 	valid := 0
 	for _, line := range realFrames(t) {
 		fr, payload, err := ParseFrame(line)
@@ -42,7 +43,7 @@ func TestRealFramesVerifyWithXor8(t *testing.T) {
 }
 
 func TestTamperedFrameRejected(t *testing.T) {
-	v, _ := NewVerifier("xor8", "3c")
+	v, _ := NewVerifier("fnv16", "CHANGE_ME_RC522_SECRET")
 	for _, line := range realFrames(t)[1:] {
 		forged := bytes.Replace(line, []byte(`"relay":0`), []byte(`"relay":1`), 1)
 		fr, payload, err := ParseFrame(forged)
@@ -74,10 +75,11 @@ func TestNullSensorValues(t *testing.T) {
 
 func TestCommandEncoding(t *testing.T) {
 	cases := map[string]Command{
-		`{"cmd":"UNLOCK","ms":5000}`: CmdUnlock(5000),
-		`{"cmd":"LOCK"}`:             CmdLock(),
-		`{"cmd":"LOCKDOWN","val":1}`: CmdLockdown(true),
-		`{"cmd":"LOCKDOWN","val":0}`: CmdLockdown(false),
+		`{"cmd":"UNLOCK","ms":5000}`:                       CmdUnlock(5000, ""),
+		`{"cmd":"UNLOCK","ms":5000,"src":"RFID_GUARDIAN"}`: CmdUnlock(5000, TriggerRFID),
+		`{"cmd":"LOCK"}`:                                   CmdLock(),
+		`{"cmd":"LOCKDOWN","val":1}`:                       CmdLockdown(true),
+		`{"cmd":"LOCKDOWN","val":0}`:                       CmdLockdown(false),
 	}
 	for want, c := range cases {
 		if got := string(bytes.TrimSpace(c.Encode())); got != want {
@@ -87,8 +89,8 @@ func TestCommandEncoding(t *testing.T) {
 }
 
 func TestEncodeFrameRoundTrip(t *testing.T) {
-	for _, mode := range []string{"xor8", "hmac"} {
-		key := map[string]string{"xor8": "3c", "hmac": "a-long-shared-secret"}[mode]
+	for _, mode := range []string{"fnv16", "hmac"} {
+		key := "a-long-shared-secret"
 		v, _ := NewVerifier(mode, key)
 		tc := 22.5
 		line := EncodeFrame(Telemetry{Seq: 7, Temp: &tc, RFID: "NONE", Trigger: "INIT"}, v)
@@ -103,6 +105,19 @@ func TestNormalizeTag(t *testing.T) {
 	for in, want := range map[string]string{"de:ad be-ef": "DEADBEEF", "NONE": "NONE", "": "NONE", " a1b2 ": "A1B2"} {
 		if got := NormalizeTag(in); got != want {
 			t.Errorf("%q: got %q want %q", in, got, want)
+		}
+	}
+}
+
+func TestWrongSecretRejected(t *testing.T) {
+	v, _ := NewVerifier("fnv16", "another-secret")
+	for _, line := range realFrames(t)[1:] {
+		fr, body, err := ParseFrame(line)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if v.Verify(body, fr.Sig) {
+			t.Fatalf("frame verified with the wrong secret: %s", line)
 		}
 	}
 }

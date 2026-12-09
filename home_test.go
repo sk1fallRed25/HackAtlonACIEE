@@ -32,11 +32,11 @@ func newRig(t *testing.T) *rig {
 	if _, err := users.Add("Ana", "A1B2C3D4"); err != nil {
 		t.Fatal(err)
 	}
-	v, _ := NewVerifier("xor8", "3c")
+	v, _ := NewVerifier("fnv16", "test-secret")
 	r := &rig{t: t, v: v, ev: ev}
 	tc, hm := 21.0, 40.0
-	r.tele = Telemetry{Temp: &tc, Hum: &hm, Gas: 150, RFID: "NONE", Trigger: TriggerInit}
-	r.h = NewHome(HomeConfig{UnlockMs: 5000, ExitDelay: 0, RFIDAuthority: "pi", PINHash: HashPIN("4321")},
+	r.tele = Telemetry{Temp: &tc, Hum: &hm, Gas: 1017, RFID: "NONE", Trigger: TriggerInit}
+	r.h = NewHome(HomeConfig{UnlockMs: 5000, ExitDelay: 0, GasAlarmBelow: 100, RFIDAuthority: "pi", PINHash: HashPIN("4321")},
 		v, users, ev, NewAppliances(), nil, func(c Command) error {
 			r.mu.Lock()
 			r.sent = append(r.sent, strings.TrimSpace(string(c.Encode())))
@@ -100,7 +100,7 @@ func TestDashboardUnlockWaitsForArduino(t *testing.T) {
 	if err := r.h.UnlockDoor("dashboard", 0); err != nil {
 		t.Fatal(err)
 	}
-	if got := r.commands(); got != `{"cmd":"UNLOCK","ms":5000}` {
+	if got := r.commands(); got != `{"cmd":"UNLOCK","ms":5000,"src":"DASHBOARD_UI"}` {
 		t.Fatalf("sent %s", got)
 	}
 	if s := r.h.State(); s.Door.Relay != 0 || s.Door.Pending == nil {
@@ -130,21 +130,27 @@ func TestUnconfirmedCommandIsReported(t *testing.T) {
 	}
 }
 
-func TestRFIDKnownTagAttributedAndFallback(t *testing.T) {
+func TestRFIDKnownTagOpensAndIsAttributed(t *testing.T) {
 	r := newRig(t)
 	r.frame(nil)
-	r.frame(func(t *Telemetry) { t.RFID = "A1B2C3D4" })
-	// Arduino did not unlock by itself within 800 ms -> hub sends UNLOCK.
-	r.h.mu.Lock()
-	r.h.fallback.At = time.Now().Add(-time.Second)
-	r.h.mu.Unlock()
-	r.h.Tick(time.Now())
-	if got := r.commands(); got != `{"cmd":"UNLOCK","ms":5000}` {
+	// Sketch: tag read -> rfid=<uid>, trigger RFID_DETECTED, relay untouched.
+	r.frame(func(t *Telemetry) { t.RFID, t.Trigger = "A1B2C3D4", TriggerRFIDDetected })
+	if got := r.commands(); got != `{"cmd":"UNLOCK","ms":5000,"src":"RFID_GUARDIAN"}` {
 		t.Fatalf("sent %q", got)
 	}
-	r.frame(func(t *Telemetry) { t.RFID, t.Relay, t.Trigger = "NONE", 1, TriggerDashboard })
-	if e := r.lastEvent(); e.Data["user"] != "Ana" {
+	r.frame(func(t *Telemetry) { t.Relay, t.Trigger = 1, TriggerDashboard })
+	e := r.lastEvent()
+	if e.Data["user"] != "Ana" || e.Data["requested_by"] != TriggerRFID || !strings.Contains(e.Msg, "Arduino trigger DASHBOARD_UI") {
 		t.Fatalf("unlock not attributed: %+v", e)
+	}
+	// Relock by timeout, then the same (sticky) tag again: still a new scan.
+	r.frame(func(t *Telemetry) { t.Relay, t.Trigger = 0, TriggerAutoTimeout })
+	r.h.mu.Lock()
+	r.h.tagSeenAt["A1B2C3D4"] = time.Now().Add(-5 * time.Second)
+	r.h.mu.Unlock()
+	r.frame(func(t *Telemetry) { t.Trigger = TriggerRFIDDetected })
+	if got := r.commands(); got != `{"cmd":"UNLOCK","ms":5000,"src":"RFID_GUARDIAN"}` {
+		t.Fatalf("second scan: sent %q", got)
 	}
 }
 
@@ -152,6 +158,7 @@ func TestRFIDGuardianRelocksUnknownTag(t *testing.T) {
 	r := newRig(t)
 	r.frame(nil)
 	r.frame(func(t *Telemetry) { t.RFID = "FFFF0000" })
+	r.commands() // re-arm LOCK after the denied scan
 	r.frame(func(t *Telemetry) { t.Relay, t.Trigger = 1, TriggerRFID })
 	if got := r.commands(); got != `{"cmd":"LOCK"}` {
 		t.Fatalf("sent %q", got)
@@ -168,7 +175,7 @@ func TestThreeUnknownTagsTriggerLockdown(t *testing.T) {
 		r.frame(func(t *Telemetry) { t.RFID = tag })
 		r.frame(func(t *Telemetry) { t.RFID = "NONE" })
 	}
-	if got := r.commands(); got != `{"cmd":"LOCKDOWN","val":1}` {
+	if got := r.commands(); !strings.HasSuffix(got, `{"cmd":"LOCKDOWN","val":1}`) {
 		t.Fatalf("sent %q", got)
 	}
 	// Even a valid user is refused during lockdown.
@@ -187,16 +194,30 @@ func TestThreeUnknownTagsTriggerLockdown(t *testing.T) {
 	}
 }
 
-func TestGasEmergencyIsNeverRelocked(t *testing.T) {
+func TestGasEmergencyOpensDoorAndLiftsLockdown(t *testing.T) {
 	r := newRig(t)
 	r.frame(nil)
-	r.frame(func(t *Telemetry) { t.Gas, t.Relay, t.Trigger = 700, 1, TriggerGasEmergency })
+	_ = r.h.SetLockdown(true, "", "dashboard")
+	r.frame(func(t *Telemetry) { t.Lockdown, t.Trigger = 1, TriggerLockdown })
+	r.commands()
+	// Sketch: gas sensor drops below 100 -> trigger GAS_EMERGENCY, relay untouched.
+	r.frame(func(t *Telemetry) { t.Gas, t.Trigger = 40, TriggerGasEmergency })
+	if got := r.commands(); got != `{"cmd":"LOCKDOWN","val":0} {"cmd":"UNLOCK","ms":60000,"src":"GAS_EMERGENCY"}` {
+		t.Fatalf("sent %q", got)
+	}
 	s := r.h.State()
-	if !s.Security.GasEmergency || s.Banner == nil {
-		t.Fatal("gas emergency not raised")
+	if !s.Security.GasEmergency || s.Banner == nil || s.Door.WantLockdown {
+		t.Fatal("gas emergency not handled")
+	}
+	r.frame(func(t *Telemetry) { t.Lockdown, t.Relay, t.Trigger = 0, 1, TriggerDashboard })
+	if e := r.ev.Query(0, 1, "door", false)[0]; e.Level != LevelAlert || e.Data["requested_by"] != TriggerGasEmergency {
+		t.Fatalf("evacuation unlock not logged: %+v", e)
 	}
 	if err := r.h.LockDoor("dashboard"); err == nil {
 		t.Fatal("lock allowed during gas emergency")
+	}
+	if err := r.h.SetLockdown(true, "", "dashboard"); err != nil || r.h.State().Door.WantLockdown {
+		t.Fatal("lockdown engaged during evacuation")
 	}
 	for _, a := range s.Appliances {
 		if a.Kind == "heater" && a.On {
@@ -206,8 +227,39 @@ func TestGasEmergencyIsNeverRelocked(t *testing.T) {
 			t.Fatal("ventilation not at max")
 		}
 	}
-	if got := r.commands(); got != "" {
-		t.Fatalf("unexpected commands %q", got)
+}
+
+func TestGasDetectedFromReadingAlone(t *testing.T) {
+	r := newRig(t)
+	r.frame(nil)
+	for i := 0; i < 3; i++ {
+		r.frame(func(t *Telemetry) { t.Gas = 50 })
+	}
+	if !r.h.State().Security.GasEmergency {
+		t.Fatal("3 low readings did not raise the emergency")
+	}
+}
+
+func TestSameUnknownTagTappedAgainIsSeen(t *testing.T) {
+	r := newRig(t)
+	r.frame(nil)
+	for i := 0; i < 3; i++ {
+		// Sketch: the tag and RFID_DETECTED stay in every frame until another event.
+		r.frame(func(t *Telemetry) { t.RFID, t.Trigger = "FFFF0001", TriggerRFIDDetected })
+		r.frame(nil)
+		if i < 2 {
+			if got := r.commands(); got != `{"cmd":"LOCK"}` {
+				t.Fatalf("tap %d: sent %q", i+1, got)
+			}
+			// LOCK on a locked relay only resets the trigger.
+			r.frame(func(t *Telemetry) { t.Trigger = TriggerDashboard })
+			r.h.mu.Lock()
+			r.h.tagSeenAt["FFFF0001"] = time.Now().Add(-5 * time.Second)
+			r.h.mu.Unlock()
+		}
+	}
+	if !r.h.State().Door.WantLockdown {
+		t.Fatal("3 taps of the same unknown tag did not trigger lockdown")
 	}
 }
 

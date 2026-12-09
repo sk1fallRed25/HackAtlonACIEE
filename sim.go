@@ -12,41 +12,39 @@ import (
 	"time"
 )
 
-// SimArduino behaves like the MEGA sketch: it streams signed telemetry every
+// SimArduino behaves like sketch_dec9a.ino: it streams signed telemetry every
 // 250 ms (and instantly on events), executes UNLOCK/LOCK/LOCKDOWN and reports
-// the physical relay state with the reason for the last activation. It lets
-// the whole system run and be demoed without the hardware.
+// the physical relay state with the reason for the last event. Like the
+// sketch, it never moves the relay on its own for RFID or gas: it only
+// reports RFID_DETECTED / GAS_EMERGENCY and the Pi decides.
 type SimArduino struct {
 	verifier Verifier
-	tagOK    func(tag string) bool // the sketch's own RFID whitelist
 
-	mu        sync.Mutex
-	out       *io.PipeWriter
-	seq       uint32
-	relay     int
-	trigger   string
-	lockdown  int
-	relockAt  time.Time
-	rfid      string
-	rfidUntil time.Time
-	pirUntil  time.Time
-	gasLeak   bool
-	gas       float64
-	kick      chan struct{}
-	inbuf     []byte
+	mu       sync.Mutex
+	seq      uint32
+	relay    int
+	trigger  string
+	lockdown int
+	relockAt time.Time
+	rfid     string // sticky, like latestRfid in the sketch
+	pirUntil time.Time
+	gasLeak  bool
+	gas      float64
+	gasLow   int
+	gasEvent time.Time
+	kick     chan struct{}
+	inbuf    []byte
 }
 
-func NewSimArduino(v Verifier, tagOK func(string) bool) *SimArduino {
-	return &SimArduino{verifier: v, tagOK: tagOK}
-}
+func NewSimArduino(v Verifier) *SimArduino { return &SimArduino{verifier: v} }
 
 // Dial returns a fresh connection, like opening the serial port (which resets the board).
 func (s *SimArduino) Dial(ctx context.Context) Dialer {
 	return func() (io.ReadWriteCloser, error) {
 		r, w := io.Pipe()
 		s.mu.Lock()
-		s.out, s.seq, s.relay, s.trigger, s.lockdown = w, 0, 0, TriggerInit, 0
-		s.gas, s.kick = 140, make(chan struct{}, 1)
+		s.seq, s.relay, s.trigger, s.lockdown, s.rfid = 0, 0, TriggerInit, 0, "NONE"
+		s.gas, s.gasLow, s.kick = 1017, 0, make(chan struct{}, 1)
 		s.mu.Unlock()
 		go s.loop(ctx, w)
 		return &simConn{r: r, s: s}, nil
@@ -64,7 +62,7 @@ func (c *simConn) Close() error                { return c.r.Close() }
 
 func (s *SimArduino) loop(ctx context.Context, w *io.PipeWriter) {
 	defer w.Close()
-	w.Write([]byte("SIMULATED MEGA: telemetry on USB serial at 115200 baud\n"))
+	w.Write([]byte("SIMULATED MEGA (sketch_dec9a behaviour)\n"))
 	tick := time.NewTicker(250 * time.Millisecond)
 	defer tick.Stop()
 	start := time.Now()
@@ -85,31 +83,30 @@ func (s *SimArduino) frame(up time.Duration) []byte {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := time.Now()
-	s.seq++
-	if s.relay == 1 && !s.relockAt.IsZero() && now.After(s.relockAt) && !s.gasLeak {
-		s.relay, s.relockAt = 0, time.Time{}
+	if s.relay == 1 && !s.relockAt.IsZero() && !now.Before(s.relockAt) {
+		s.relay, s.relockAt, s.trigger = 0, time.Time{}, TriggerAutoTimeout
 	}
-	target := 140.0
+	// MQ module on an analog pin: ~1017 in clean air, near 0 with gas.
+	target := 1017.0
 	if s.gasLeak {
-		target = 720
+		target = 30
 	}
-	s.gas += (target-s.gas)*0.15 + rand.NormFloat64()*2
-	if s.gasLeak && s.gas > 400 && (s.relay == 0 || s.trigger != TriggerGasEmergency) {
-		s.relay, s.trigger, s.relockAt = 1, TriggerGasEmergency, time.Time{}
+	s.gas += (target - s.gas) * 0.5
+	if s.gas < 100 {
+		s.gasLow++
+	} else {
+		s.gasLow = 0
 	}
-	if !s.gasLeak && s.trigger == TriggerGasEmergency && s.relay == 1 && s.gas < 300 {
-		s.relay = 0
+	if s.gasLow >= 3 && (s.gasEvent.IsZero() || now.Sub(s.gasEvent) >= 10*time.Second) {
+		s.gasEvent, s.trigger = now, TriggerGasEmergency
 	}
-	tc := 22.5 + 0.6*math.Sin(up.Seconds()/90)
-	hm := 46 + 2*math.Sin(up.Seconds()/140)
-	tc, hm = math.Round(tc*10)/10, math.Round(hm*10)/10
-	t := Telemetry{Seq: s.seq, Temp: &tc, Hum: &hm, Gas: int(s.gas), RFID: "NONE",
+	tc := math.Round((22.5+0.6*math.Sin(up.Seconds()/90))*10) / 10
+	hm := math.Round((46+2*math.Sin(up.Seconds()/140))*10) / 10
+	s.seq++
+	t := Telemetry{Seq: s.seq, Temp: &tc, Hum: &hm, Gas: int(s.gas + rand.Float64()), RFID: s.rfid,
 		Relay: s.relay, Trigger: s.trigger, Lockdown: s.lockdown}
 	if now.Before(s.pirUntil) {
 		t.PIR = 1
-	}
-	if now.Before(s.rfidUntil) {
-		t.RFID = s.rfid
 	}
 	return EncodeFrame(t, s.verifier)
 }
@@ -121,7 +118,8 @@ func (s *SimArduino) poke() {
 	}
 }
 
-// receive parses command lines written by the Pi. It never blocks.
+// receive parses command lines written by the Pi, like handleCommand() in
+// the sketch (which ignores "src" and reports DASHBOARD_UI). It never blocks.
 func (s *SimArduino) receive(p []byte) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -140,23 +138,22 @@ func (s *SimArduino) receive(p []byte) {
 		switch c.Cmd {
 		case "UNLOCK":
 			if s.lockdown == 1 {
+				s.trigger = TriggerLockdownReject
 				continue
 			}
 			ms := c.Ms
 			if ms <= 0 {
 				ms = 5000
 			}
+			ms = min(ms, 60000)
 			s.relay, s.trigger, s.relockAt = 1, TriggerDashboard, time.Now().Add(time.Duration(ms)*time.Millisecond)
 		case "LOCK":
-			if s.trigger != TriggerGasEmergency || !s.gasLeak {
-				s.relay, s.relockAt = 0, time.Time{}
-			}
+			s.relay, s.relockAt, s.trigger = 0, time.Time{}, TriggerDashboard
 		case "LOCKDOWN":
-			if c.Val != nil {
-				s.lockdown = *c.Val
-				if s.lockdown == 1 && !s.gasLeak {
-					s.relay = 0
-				}
+			if c.Val != nil && *c.Val == 0 {
+				s.lockdown, s.trigger = 0, TriggerLockdownClear
+			} else {
+				s.lockdown, s.relay, s.relockAt, s.trigger = 1, 0, time.Time{}, TriggerLockdown
 			}
 		}
 	}
@@ -170,22 +167,20 @@ func (s *SimArduino) Inject(kind, arg string) error {
 	if s.kick == nil {
 		return errors.New("simulator not connected")
 	}
-	now := time.Now()
 	switch kind {
 	case "rfid":
 		tag := NormalizeTag(arg)
 		if tag == "NONE" {
 			return errors.New("tag required")
 		}
-		s.rfid, s.rfidUntil = tag, now.Add(time.Second)
-		// Like the real sketch: whitelisted tags unlock locally (RFID_GUARDIAN).
-		if s.lockdown == 0 && s.tagOK != nil && s.tagOK(tag) {
-			s.relay, s.trigger, s.relockAt = 1, TriggerRFID, now.Add(5*time.Second)
+		s.rfid, s.trigger = tag, TriggerRFIDDetected
+		if s.lockdown == 1 {
+			s.trigger = TriggerRFIDBlocked
 		}
 	case "gas":
 		s.gasLeak = arg == "on"
 	case "motion":
-		s.pirUntil = now.Add(3 * time.Second)
+		s.pirUntil = time.Now().Add(3 * time.Second)
 	default:
 		return errors.New("unknown simulation event")
 	}
