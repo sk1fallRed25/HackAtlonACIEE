@@ -66,10 +66,11 @@ struct LineBuffer {
   byte length;
   bool discard;
   bool ready;
+  bool dropped; // a too-long line was thrown away: report it
 };
 
-LineBuffer serial1Line = {"Serial1", {0}, 0, false, false};
-LineBuffer usbLine = {"USB", {0}, 0, false, false};
+LineBuffer serial1Line = {"Serial1", {0}, 0, false, false, false};
+LineBuffer usbLine = {"USB", {0}, 0, false, false, false};
 const char* commandPort = "";
 
 void pumpSerial();
@@ -199,10 +200,12 @@ void sendTelemetry() {
 }
 
 void unlockFor(unsigned long milliseconds, const char* trigger) {
-  if (lockdown && strcmp(trigger, "GAS_EMERGENCY") != 0) {
+  // No exception, gas included: a gas sensor anyone can reach from outside
+  // must not be a way through the lockdown.
+  if (lockdown) {
+    Serial.println(F("UNLOCK rejected: lockdown is active"));
     lastTrigger = "LOCKDOWN_REJECT";
     sendTelemetry();
-    Serial.println(F("UNLOCK rejected: lockdown is active"));
     return;
   }
 
@@ -210,9 +213,11 @@ void unlockFor(unsigned long milliseconds, const char* trigger) {
   digitalWrite(RELAY_PIN, RELAY_ON);
   lastTrigger = trigger;
   unlockUntil = millis() + milliseconds;
-  sendTelemetry();
+  // Debug text first, telemetry last: the Pi reacts to the frame at once and
+  // nothing slow may run while its next command arrives.
   Serial.print(F("RELAY physical state=UNLOCKED trigger="));
   Serial.println(trigger);
+  sendTelemetry();
 }
 
 void lockNow(const char* trigger) {
@@ -220,9 +225,9 @@ void lockNow(const char* trigger) {
   digitalWrite(RELAY_PIN, RELAY_OFF);
   unlockUntil = 0;
   lastTrigger = trigger;
-  sendTelemetry();
   Serial.print(F("RELAY physical state=LOCKED trigger="));
   Serial.println(trigger);
+  sendTelemetry();
 }
 
 bool hasCommand(const char* line, const char* command) {
@@ -322,10 +327,6 @@ void handleCommand(const char* line) {
       src = "RFID_GUARDIAN";
     }
 
-    if (strstr(line, "\"src\":\"GAS_EMERGENCY\"")) {
-      src = "GAS_EMERGENCY";
-    }
-
     unlockFor(milliseconds, src);
 
   } else if (hasCommand(line, "LOCK")) {
@@ -356,6 +357,7 @@ void pumpPort(Stream& port, LineBuffer& line) {
         line.ready = true;
       } else {
         line.length = 0;
+        if (line.discard) line.dropped = true;
       }
       line.discard = false;
     } else if (line.discard || c == '\r') {
@@ -375,6 +377,11 @@ void pumpSerial() {
 }
 
 void runLine(LineBuffer& line) {
+  if (line.dropped) {
+    line.dropped = false;
+    commandPort = line.port;
+    rejectCommand(F("line too long"));
+  }
   if (!line.ready) return;
   char command[sizeof(line.text)];
   memcpy(command, line.text, line.length + 1);
@@ -432,16 +439,18 @@ void checkRfid() {
   }
   latestRfid.toUpperCase();
 
-  lastTrigger = lockdown ? "RFID_BLOCKED" : "RFID_DETECTED";
-  sendTelemetry();
-
-  latestRfid = "NONE";
-
-  Serial.println(F("RFID detected; relay remains under Raspberry Pi control"));
-
+  // Finish with the card before reporting it: PICC_HaltA() waits ~25 ms for
+  // an answer that never comes, and the Pi sends UNLOCK right after the
+  // frame. A 70-byte command arriving during that wait overflowed the 64-byte
+  // receive buffer and was lost.
   reader->PICC_HaltA();
   reader->PCD_StopCrypto1();
   rfidCooldownUntil = millis() + RFID_COOLDOWN_MS;
+  Serial.println(F("RFID detected; relay remains under Raspberry Pi control"));
+
+  lastTrigger = lockdown ? "RFID_BLOCKED" : "RFID_DETECTED";
+  sendTelemetry();
+  latestRfid = "NONE";
 }
 
 void checkGasEmergency() {
@@ -455,9 +464,9 @@ void checkGasEmergency() {
       (lastGasEvent == 0 ||
        (long)(millis() - lastGasEvent) >= (long)GAS_EVENT_COOLDOWN_MS)) {
     lastGasEvent = millis();
+    Serial.println(F("GAS emergency reported; relay remains under Raspberry Pi control"));
     lastTrigger = "GAS_EMERGENCY";
     sendTelemetry();
-    Serial.println(F("GAS emergency reported; relay remains under Raspberry Pi control"));
   }
 }
 

@@ -1,8 +1,10 @@
 package main
 
 import (
+	"crypto/sha256"
 	"crypto/subtle"
 	"embed"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -21,6 +23,30 @@ import (
 
 //go:embed web
 var webFS embed.FS
+
+// webVersion names the dashboard files built into this binary. Every stream
+// starts with it: a dashboard that reconnects to a hub with other files
+// reloads itself, so the kiosk (no address bar, often no keyboard) picks up
+// an update on its own.
+var webVersion = hashFiles(webFS)
+
+// hashFiles is a short hash of every file's path and content.
+func hashFiles(fsys fs.FS) string {
+	h := sha256.New()
+	_ = fs.WalkDir(fsys, ".", func(p string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return err
+		}
+		b, err := fs.ReadFile(fsys, p)
+		if err != nil {
+			return err
+		}
+		fmt.Fprintf(h, "%s %d\n", p, len(b))
+		h.Write(b)
+		return nil
+	})
+	return hex.EncodeToString(h.Sum(nil)[:6])
+}
 
 // Hub fans out server-sent events to every connected dashboard / mobile app.
 type Hub struct {
@@ -231,7 +257,7 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request) {
 	c := s.hub.add()
 	defer s.hub.remove(c)
 	b, _ := json.Marshal(s.home.State())
-	fmt.Fprintf(w, "retry: 1000\nevent: state\ndata: %s\n\n", b)
+	fmt.Fprintf(w, "retry: 1000\nevent: hello\ndata: {\"web\":\"%s\"}\n\nevent: state\ndata: %s\n\n", webVersion, b)
 	fl.Flush()
 	ping := time.NewTicker(15 * time.Second)
 	defer ping.Stop()
@@ -258,6 +284,7 @@ func (s *Server) mjpeg(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "multipart/x-mixed-replace; boundary=frame")
 	w.Header().Set("Cache-Control", "no-store")
+	defer s.cam.Watch()() // AI person detection runs while someone watches
 	fl, _ := w.(http.Flusher)
 	for {
 		frame, next := s.cam.Latest()
@@ -311,6 +338,8 @@ func (s *Server) secure(next http.Handler) http.Handler {
 		h.Set("Referrer-Policy", "no-referrer")
 		if strings.HasPrefix(r.URL.Path, "/api/") {
 			h.Set("Cache-Control", "no-store")
+		} else {
+			h.Set("Cache-Control", "no-cache") // dashboard files: always the ones this hub serves
 		}
 		if !isLoopback(r) {
 			tok := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")

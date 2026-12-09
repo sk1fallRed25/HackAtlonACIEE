@@ -1,21 +1,23 @@
-# Runs the hub at boot.
-#   go build -o bin/smarthome .
-#   mkdir -p data && sudo cp smarthome.service /etc/systemd/system/ && sudo systemctl enable --now smarthome
+# Runs the hub at boot. Install (once):
+#   go build -o bin/smarthome . && mkdir -p data
+#   sudo install -m 600 smarthome.env.example /etc/smarthome.env   # then edit PIN + secret
+#   sudo cp smarthome.service smarthome-time.service /etc/systemd/system/
+#   sudo systemctl daemon-reload && sudo systemctl enable --now smarthome-time smarthome
 #   journalctl -u smarthome -f
 [Unit]
 Description=Smart home hub (Raspberry Pi)
-After=network.target
+# Start with the right time when possible (the Pi has no battery clock).
+Wants=smarthome-time.service
+After=network.target smarthome-time.service
 
 [Service]
 User=admin
 Group=admin
 SupplementaryGroups=dialout video
 WorkingDirectory=/home/admin/aciee/HackAtlonACIEE
-# Change the PIN before the demo. Add -addr 0.0.0.0:8080 when the mobile app needs access.
-Environment=SMARTHOME_PIN=1234
-# Must equal SHARED_SECRET in sketch_dec9a.ino.
-Environment=SMARTHOME_SIG_KEY=CHANGE_ME_RC522_SECRET
-ExecStart=/home/admin/aciee/HackAtlonACIEE/bin/smarthome -serial auto
+# PIN, shared secret and listen address. Root-only file, never in git.
+EnvironmentFile=/etc/smarthome.env
+ExecStart=/home/admin/aciee/HackAtlonACIEE/bin/smarthome -serial auto -addr ${SMARTHOME_ADDR}
 Restart=always
 RestartSec=2
 

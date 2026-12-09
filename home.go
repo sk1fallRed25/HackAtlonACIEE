@@ -24,7 +24,8 @@ type Home struct {
 	users  *UserStore
 	events *EventLog
 	appl   *Appliances
-	cam    *Camera // may be nil
+	cam    *Camera      // may be nil
+	ai     *PersonWatch // AI person detection; may be nil
 	notify func()
 
 	mu sync.Mutex
@@ -64,23 +65,31 @@ type Home struct {
 	pirAt, camAt  time.Time
 	camScore      float64
 	motionWarnAt  time.Time
+	personAt      time.Time   // last time the AI saw a person moving, while armed
+	personFrame   []byte      // ... in this camera frame
+	personBoxes   []PersonBox // ... at these places
+	aiEmpty       int         // AI results in a row without a moving person, during motion
 	intruder      *Intrusion
 	gasEmergency  bool
 	gasStart      time.Time // emergency start (or last GAS_EMERGENCY report)
-	gasUnlockAt   time.Time // last evacuation UNLOCK sent
 	gasLow        int       // consecutive frames below the alarm level
 	gasOK         int       // consecutive frames above it
+	heatAlarm     bool      // temperature at or above TempAlarmAbove
+	heatStart     time.Time
+	heatHigh      int // consecutive frames at or above the alarm temperature
+	heatOK        int // consecutive frames clearly below it
 	banner        *Banner
 	pinFails      int
 	pinBlockUntil time.Time
 }
 
 type HomeConfig struct {
-	UnlockMs      int
-	ExitDelay     time.Duration
-	GasAlarmBelow int    // raw gas value below which gas is present (sketch: GAS_EMERGENCY_RAW = 100); 0 = trigger only
-	RFIDAuthority string // "pi": the hub's user list is the authority
-	PINHash       [32]byte
+	UnlockMs       int
+	ExitDelay      time.Duration
+	GasAlarmBelow  int    // raw gas value below which gas is present (sketch: GAS_EMERGENCY_RAW = 100); 0 = trigger only
+	RFIDAuthority  string // "pi": the hub's user list is the authority
+	PINHash        [32]byte
+	TempAlarmAbove float64 // °C at or above which the fire alarm goes off (the DHT11 reads up to 50); 0 = off
 }
 
 type LinkStats struct {
@@ -111,7 +120,7 @@ type Pending struct {
 const RetryAfter = 600 * time.Millisecond
 
 func unlockTrigger(t string) bool {
-	return t == TriggerDashboard || t == TriggerRFID || t == TriggerGasEmergency
+	return t == TriggerDashboard || t == TriggerRFID
 }
 
 func newPending(c Command, source, user string, now time.Time) *Pending {
@@ -134,6 +143,7 @@ type Intrusion struct {
 	At       time.Time `json:"at"`
 	Reason   string    `json:"reason"`
 	Snapshot string    `json:"snapshot,omitempty"`
+	person   bool      // the camera AI's picture of the person is attached
 }
 
 type Banner struct {
@@ -292,17 +302,22 @@ func (h *Home) process(prev Telemetry, had bool, t Telemetry, now time.Time) {
 	}
 
 	h.checkGas(t, triggerEdge && t.Trigger == TriggerGasEmergency, now)
+	h.checkHeat(t, now)
 
 	if t.PIR == 1 {
 		h.pirAt = now
+		if h.mode == "AWAY" && h.armed {
+			h.ai.Poke() // look for a person now
+		}
 	}
 	h.evaluateIntrusion(now)
 }
 
 // checkGas: the sketch's gas sensor reads ~1017 in clean air and drops below
 // GAS_EMERGENCY_RAW (100) when gas is present. The sketch then reports
-// trigger GAS_EMERGENCY but leaves the relay to the Pi, so the hub declares
-// the emergency and opens the door for evacuation.
+// trigger GAS_EMERGENCY and the hub declares the emergency. The door is never
+// opened for it: a gas sensor anyone can blow gas at from outside must not
+// be a way into the house.
 func (h *Home) checkGas(t Telemetry, reported bool, now time.Time) {
 	if h.cfg.GasAlarmBelow > 0 && t.Gas < h.cfg.GasAlarmBelow {
 		h.gasLow, h.gasOK = h.gasLow+1, 0
@@ -332,23 +347,37 @@ func (h *Home) checkGas(t Telemetry, reported bool, now time.Time) {
 func (h *Home) startGas(t Telemetry, now time.Time) {
 	h.gasEmergency, h.gasStart = true, now
 	h.appl.GasEmergency(true)
-	e := h.events.Add(LevelAlert, "gas", fmt.Sprintf("GAS EMERGENCY (sensor %d) — heating cut, ventilation at maximum, door unlocked for evacuation", t.Gas), map[string]any{"gas": t.Gas})
+	e := h.events.Add(LevelAlert, "gas", fmt.Sprintf("GAS EMERGENCY (sensor %d) — heating cut, ventilation at maximum; the door is not opened automatically", t.Gas), map[string]any{"gas": t.Gas})
 	h.banner = &Banner{Level: LevelAlert, Kind: "gas", Msg: "Gas leak detected — leave the house", At: e.Time}
-	if h.lockdownActive() {
-		// The sketch refuses UNLOCK during lockdown: lift it first.
-		h.wantLockdown, h.lockdownSync, h.lockdownTries, h.lockdownSent = false, true, 0, now
-		h.sendLocked(CmdLockdown(false))
-		h.events.Add(LevelWarn, "security", "Lockdown lifted for the evacuation", nil)
-	}
-	h.evacuate(now)
 }
 
-// evacuate keeps the door open (the sketch caps one UNLOCK at 60 s).
-func (h *Home) evacuate(now time.Time) {
-	h.gasUnlockAt = now
-	c := CmdUnlock(60000, TriggerGasEmergency)
-	h.pending = newPending(c, TriggerGasEmergency, "evacuation", now)
-	h.sendLocked(c)
+// checkHeat is the fire alarm: the temperature at or above TempAlarmAbove on
+// 3 readings in a row raises it, armed or not. Like the gas alarm it cuts
+// the heating and leaves the door alone.
+func (h *Home) checkHeat(t Telemetry, now time.Time) {
+	limit := h.cfg.TempAlarmAbove
+	if limit <= 0 || t.Temp == nil {
+		return
+	}
+	switch {
+	case *t.Temp >= limit:
+		h.heatHigh, h.heatOK = h.heatHigh+1, 0
+	case *t.Temp < limit-2: // 2 °C of margin, so readings around the limit do not flicker
+		h.heatHigh, h.heatOK = 0, h.heatOK+1
+	default:
+		h.heatHigh, h.heatOK = 0, 0
+	}
+	if !h.heatAlarm && h.heatHigh >= 3 {
+		h.heatAlarm, h.heatStart = true, now
+		h.appl.HeatAlarm(true)
+		e := h.events.Add(LevelAlert, "fire", fmt.Sprintf("HIGH TEMPERATURE %.1f°C (alarm at %.0f°C) — possible fire, heating cut", *t.Temp, limit), map[string]any{"t": *t.Temp})
+		h.banner = &Banner{Level: LevelAlert, Kind: "heat", Msg: fmt.Sprintf("Temperature %.1f°C — possible fire", *t.Temp), At: e.Time}
+	}
+	if h.heatAlarm && h.heatOK >= 20 && now.Sub(h.heatStart) > 15*time.Second { // ~5 s of normal readings
+		h.heatAlarm = false
+		h.appl.HeatAlarm(false)
+		h.events.Add(LevelInfo, "fire", fmt.Sprintf("Temperature back to normal (%.1f°C) — heating unblocked", *t.Temp), map[string]any{"t": *t.Temp})
+	}
 }
 
 func (h *Home) onRelay(had bool, t Telemetry, now time.Time) {
@@ -388,15 +417,8 @@ func (h *Home) onRelay(had bool, t Telemetry, now time.Time) {
 	if source != t.Trigger {
 		msg += " (Arduino trigger " + t.Trigger + ")"
 	}
-	level := LevelInfo
-	if source == TriggerGasEmergency {
-		level = LevelAlert
-	}
-	h.events.Add(level, "door", msg, data)
+	h.events.Add(LevelInfo, "door", msg, data)
 
-	if h.gasEmergency || source == TriggerGasEmergency {
-		return // never fight an evacuation
-	}
 	// Guardian: the hub's user list is the authority for RFID access.
 	if t.Trigger == TriggerRFID && h.cfg.RFIDAuthority == "pi" {
 		s := h.lastScan
@@ -485,33 +507,52 @@ func (h *Home) rearmRFID() {
 	}
 }
 
+// evaluateIntrusion: while armed, PIR motion or a person the camera AI sees
+// moving is an intruder. Motion only the camera saw is logged, not alarmed:
+// without a person it is a curtain, the sun or a pet.
 func (h *Home) evaluateIntrusion(now time.Time) {
 	if h.mode != "AWAY" || !h.armed {
 		return
 	}
-	pir := now.Sub(h.pirAt) < 4*time.Second
-	cam := now.Sub(h.camAt) < 4*time.Second
-	camOK := h.cam.OK()
-	confirmed := (pir && cam) || (pir && !camOK)
-	if confirmed && (h.intruder == nil || now.Sub(h.intruder.At) > time.Minute) {
-		reason := "PIR + camera motion"
-		if !camOK {
-			reason = "PIR (camera unavailable)"
+	const window = 4 * time.Second
+	// Motion counts once the house is armed: the PIR still seeing the owner
+	// leave during the exit delay is not an intruder.
+	pir := now.Sub(h.pirAt) < window && !h.pirAt.Before(h.armAt)
+	person := now.Sub(h.personAt) < window
+	if (pir || person) && (h.intruder == nil || now.Sub(h.intruder.At) > time.Minute) {
+		reason := "PIR motion"
+		switch {
+		case pir && person:
+			reason = "PIR motion + person seen by the camera AI"
+		case person:
+			reason = "person seen moving by the camera AI"
 		}
-		snap := h.cam.Snapshot("intruder")
-		h.intruder = &Intrusion{At: now, Reason: reason, Snapshot: snap}
+		var snap string
+		if person {
+			snap = h.cam.SnapshotBoxes("intruder", h.personFrame, h.personBoxes)
+		} else {
+			snap = h.cam.Snapshot("intruder")
+		}
+		h.intruder = &Intrusion{At: now, Reason: reason, Snapshot: snap, person: person}
 		h.alert("security", "INTRUDER DETECTED ("+reason+")", snap)
 		h.appl.AllLights(true)
 		h.engageLockdown("intruder detected", snap)
 		return
 	}
-	if (pir || cam) && !confirmed && now.Sub(h.motionWarnAt) > 30*time.Second {
+	if pir || person || now.Sub(h.camAt) >= window || now.Sub(h.motionWarnAt) < 30*time.Second {
+		return
+	}
+	switch { // camera motion alone
+	case !h.ai.OK():
 		h.motionWarnAt = now
-		src := "PIR"
-		if cam {
-			src = "camera"
-		}
-		h.events.Add(LevelWarn, "security", "Motion while armed ("+src+") — waiting for a second sensor to confirm", nil)
+		h.events.AddEvent(Event{Level: LevelWarn, Kind: "security",
+			Msg:      "Camera motion while armed, PIR quiet — check the snapshot",
+			Snapshot: h.cam.Snapshot("motion")})
+	case h.aiEmpty >= 3:
+		h.motionWarnAt = now
+		h.events.AddEvent(Event{Level: LevelWarn, Kind: "security",
+			Msg:      "Camera motion while armed, but the AI sees no person — not treated as an intruder",
+			Snapshot: h.cam.Snapshot("no-person")})
 	}
 }
 
@@ -521,6 +562,54 @@ func (h *Home) OnCameraMotion(score float64) {
 	defer h.mu.Unlock()
 	now := time.Now()
 	h.camAt, h.camScore = now, score
+	if h.mode == "AWAY" && h.armed {
+		h.ai.Poke()
+	}
+	h.evaluateIntrusion(now)
+	h.notify()
+}
+
+// SetPersonWatch connects AI person detection (call before starting it).
+func (h *Home) SetPersonWatch(p *PersonWatch) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.ai = p
+}
+
+// WatchForPeople tells the AI to keep looking: the house is armed or arming.
+// It starts with the exit delay so it has a fresh answer the moment the
+// house arms; what it sees before then is ignored (OnPersons).
+func (h *Home) WatchForPeople() bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.mode == "AWAY"
+}
+
+// OnPersons is called by the AI person detection with each result.
+func (h *Home) OnPersons(r PersonResult) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	now := time.Now()
+	if h.mode == "AWAY" && h.armed {
+		moving := false
+		for _, b := range r.Boxes {
+			moving = moving || b.Moving
+		}
+		switch {
+		case moving:
+			h.personAt, h.personFrame, h.personBoxes, h.aiEmpty = r.At, r.Frame, r.Boxes, 0
+			if i := h.intruder; i != nil && !i.person && now.Sub(i.At) < time.Minute {
+				// The PIR raised the alarm; now the camera shows who it is.
+				i.person, i.Reason = true, i.Reason+" + person seen by the camera AI"
+				i.Snapshot = h.cam.SnapshotBoxes("intruder", r.Frame, r.Boxes)
+				h.events.AddEvent(Event{Level: LevelAlert, Kind: "security", Msg: "Intruder on camera: the AI sees a person", Snapshot: i.Snapshot})
+			}
+		case now.Sub(h.camAt) < 4*time.Second:
+			h.aiEmpty++
+		default:
+			h.aiEmpty = 0
+		}
+	}
 	h.evaluateIntrusion(now)
 	h.notify()
 }
@@ -538,12 +627,6 @@ func (h *Home) Tick(now time.Time) {
 			level = LevelAlert
 		}
 		h.events.Add(level, "link", "Arduino telemetry lost (no valid frame for 2 s)", nil)
-	}
-	// Keep the door open while the gas emergency lasts.
-	if h.gasEmergency && h.online && (now.Sub(h.gasUnlockAt) > 50*time.Second ||
-		(h.tele.Relay == 0 && h.pending == nil && now.Sub(h.gasUnlockAt) > 5*time.Second)) {
-		h.evacuate(now)
-		changed = true
 	}
 	if p := h.pending; p != nil && p.Sent && !p.retried && h.online && now.Sub(p.sentAt) > RetryAfter {
 		p.retried, p.sentAt = true, now
@@ -613,10 +696,6 @@ func (h *Home) lockdownActive() bool {
 }
 
 func (h *Home) engageLockdown(reason, snap string) {
-	if h.gasEmergency {
-		h.events.Add(LevelWarn, "security", "Lockdown not engaged ("+reason+"): gas evacuation in progress", nil)
-		return
-	}
 	if !h.wantLockdown {
 		h.events.AddEvent(Event{Level: LevelAlert, Kind: "security", Msg: "LOCKDOWN requested: " + reason, Snapshot: snap})
 	}
@@ -632,6 +711,8 @@ func (h *Home) setMode(mode, by string) {
 		return
 	}
 	h.mode = mode
+	// What the AI saw belongs to one armed period only.
+	h.personAt, h.personFrame, h.personBoxes, h.aiEmpty = time.Time{}, nil, nil, 0
 	if mode == "AWAY" {
 		h.armed, h.armAt = false, time.Now().Add(h.cfg.ExitDelay)
 		h.appl.AllLights(false)
@@ -701,9 +782,6 @@ func (h *Home) UnlockDoor(by string, ms int) error {
 
 func (h *Home) LockDoor(by string) error {
 	return h.do(func() error {
-		if h.gasEmergency {
-			return errors.New("gas emergency — door stays unlocked for evacuation")
-		}
 		if !h.online {
 			return errors.New("Arduino is offline")
 		}
@@ -867,6 +945,7 @@ type State struct {
 	Enroll     *Enroll      `json:"enroll"`
 	Banner     *Banner      `json:"banner"`
 	Camera     CameraStatus `json:"camera"`
+	AI         AIStatus     `json:"ai"`
 	Sim        bool         `json:"sim"`
 }
 
@@ -883,13 +962,15 @@ type LinkView struct {
 }
 
 type SensorView struct {
-	Temp     *float64 `json:"t"`
-	Hum      *float64 `json:"h"`
-	Gas      int      `json:"gas"`
-	GasLevel string   `json:"gas_level"`
-	GasBelow int      `json:"gas_alarm_below"`
-	PIR      int      `json:"pir"`
-	RFID     string   `json:"rfid"`
+	Temp      *float64 `json:"t"`
+	Hum       *float64 `json:"h"`
+	Gas       int      `json:"gas"`
+	GasLevel  string   `json:"gas_level"`
+	GasBelow  int      `json:"gas_alarm_below"`
+	PIR       int      `json:"pir"`
+	RFID      string   `json:"rfid"`
+	TempLevel string   `json:"temp_level"`       // ok, alarm
+	TempAbove float64  `json:"temp_alarm_above"` // 0 = no fire alarm
 }
 
 type DoorView struct {
@@ -909,7 +990,9 @@ type SecurityView struct {
 	Intruder     *Intrusion `json:"intruder"`
 	PIRAgoMs     int64      `json:"pir_ago_ms"`
 	CamAgoMs     int64      `json:"cam_ago_ms"`
+	PersonAgoMs  int64      `json:"person_ago_ms"` // moving person seen by the AI while armed
 	GasEmergency bool       `json:"gas_emergency"`
+	HeatAlarm    bool       `json:"heat_alarm"`
 }
 
 func ago(now, t time.Time) int64 {
@@ -938,7 +1021,12 @@ func (h *Home) State() State {
 		if rfid != "NONE" {
 			rfid = maskTag(rfid)
 		}
-		s.Sensors = &SensorView{Temp: t.Temp, Hum: t.Hum, Gas: t.Gas, GasLevel: lvl, GasBelow: h.cfg.GasAlarmBelow, PIR: t.PIR, RFID: rfid}
+		heat := "ok"
+		if h.heatAlarm {
+			heat = "alarm"
+		}
+		s.Sensors = &SensorView{Temp: t.Temp, Hum: t.Hum, Gas: t.Gas, GasLevel: lvl, GasBelow: h.cfg.GasAlarmBelow, PIR: t.PIR, RFID: rfid,
+			TempLevel: heat, TempAbove: h.cfg.TempAlarmAbove}
 		s.Door = DoorView{Known: true, Relay: t.Relay, Trigger: t.Trigger, Lockdown: t.Lockdown}
 	}
 	s.Door.WantLockdown = h.wantLockdown
@@ -952,7 +1040,7 @@ func (h *Home) State() State {
 		s.Door.LastScan = &sc
 	}
 	s.Security = SecurityView{Mode: h.mode, Armed: h.armed, Intruder: h.intruder,
-		PIRAgoMs: ago(now, h.pirAt), CamAgoMs: ago(now, h.camAt), GasEmergency: h.gasEmergency}
+		PIRAgoMs: ago(now, h.pirAt), CamAgoMs: ago(now, h.camAt), PersonAgoMs: ago(now, h.personAt), GasEmergency: h.gasEmergency, HeatAlarm: h.heatAlarm}
 	if h.mode == "AWAY" && !h.armed {
 		s.Security.ArmInS = int(time.Until(h.armAt).Seconds()) + 1
 	}
@@ -964,5 +1052,6 @@ func (h *Home) State() State {
 	}
 	s.Banner = h.banner
 	s.Camera = h.cam.Status()
+	s.AI = h.ai.Status()
 	return s
 }

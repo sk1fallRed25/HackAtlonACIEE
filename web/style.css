@@ -141,6 +141,13 @@ input[type=range] { width: 100%; height: 36px; accent-color: #fde047; }
 .cam-view img { width: 100%; height: 100%; object-fit: contain; }
 .cam-status { position: absolute; left: 8px; top: 8px; font-size: 12px; background: rgba(0,0,0,.6); padding: 3px 8px; border-radius: 6px; }
 .cam-status.motion { background: var(--bad); }
+.cam-boxes { position: absolute; pointer-events: none; }
+.pbox { position: absolute; border: 2px solid var(--warn); border-radius: 4px; }
+.pbox.moving { border-color: var(--bad); }
+.pbox span { position: absolute; left: -2px; bottom: 100%; font-size: 11px; line-height: 16px; padding: 0 5px; border-radius: 4px 4px 0 0; background: var(--warn); color: #000; white-space: nowrap; }
+.pbox.moving span { background: var(--bad); color: #fff; }
+.pbox.low span { top: 0; bottom: auto; border-radius: 0 0 4px 0; }
+.ai-state { font-size: 22px; font-weight: 700; margin-top: 2px; }
 .cam-side { width: 170px; overflow-y: auto; }
 .snaps { display: grid; gap: 6px; margin-top: 6px; }
 .snaps figure { margin: 0; }

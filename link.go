@@ -134,6 +134,10 @@ func (l *Link) writeLoop(w io.Writer, done <-chan struct{}) {
 			if l.sign != nil {
 				line = c.EncodeSigned(l.sign)
 			}
+			// A leading newline ends whatever is left of an earlier line
+			// that lost its own newline on the way, so this command always
+			// arrives as a line of its own (the sketch ignores empty lines).
+			line = append([]byte{'\n'}, line...)
 			if _, err := w.Write(line); err != nil {
 				log.Printf("serial: write: %v", err)
 			}

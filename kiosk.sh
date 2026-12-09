@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # Opens the dashboard full screen on the official 7" touchscreen.
 # One-time setup:   sudo apt install -y chromium
-# Autostart (labwc): echo "$PWD/kiosk.sh &" >> ~/.config/labwc/autostart
+# Autostart at login: mkdir -p ~/.config/autostart && cp smarthome-kiosk.desktop ~/.config/autostart/
+# (not ~/.config/labwc/autostart: that file replaces the system one and the
+# desktop panel would disappear). Exit the kiosk with Alt+F4.
 set -euo pipefail
 URL="${1:-http://127.0.0.1:8080}"
 

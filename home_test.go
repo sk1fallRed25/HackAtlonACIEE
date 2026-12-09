@@ -194,7 +194,10 @@ func TestThreeUnknownTagsTriggerLockdown(t *testing.T) {
 	}
 }
 
-func TestGasEmergencyOpensDoorAndLiftsLockdown(t *testing.T) {
+// Gas never opens the house: a gas sensor anyone can blow gas at from outside
+// must not be a way in. Heating off, ventilation at maximum; the door, the
+// lockdown and its guard stay as they are.
+func TestGasEmergencyNeverOpensTheDoor(t *testing.T) {
 	r := newRig(t)
 	r.frame(nil)
 	_ = r.h.SetLockdown(true, "", "dashboard")
@@ -202,30 +205,29 @@ func TestGasEmergencyOpensDoorAndLiftsLockdown(t *testing.T) {
 	r.commands()
 	// Sketch: gas sensor drops below 100 -> trigger GAS_EMERGENCY, relay untouched.
 	r.frame(func(t *Telemetry) { t.Gas, t.Trigger = 40, TriggerGasEmergency })
-	if got := r.commands(); got != `{"cmd":"LOCKDOWN","val":0} {"cmd":"UNLOCK","ms":60000,"src":"GAS_EMERGENCY"}` {
+	if got := r.commands(); got != "" {
 		t.Fatalf("sent %q", got)
 	}
 	s := r.h.State()
-	if !s.Security.GasEmergency || s.Banner == nil || s.Door.WantLockdown {
-		t.Fatal("gas emergency not handled")
-	}
-	r.frame(func(t *Telemetry) { t.Lockdown, t.Relay, t.Trigger = 0, 1, TriggerDashboard })
-	if e := r.ev.Query(0, 1, "door", false)[0]; e.Level != LevelAlert || e.Data["requested_by"] != TriggerGasEmergency {
-		t.Fatalf("evacuation unlock not logged: %+v", e)
-	}
-	if err := r.h.LockDoor("dashboard"); err == nil {
-		t.Fatal("lock allowed during gas emergency")
-	}
-	if err := r.h.SetLockdown(true, "", "dashboard"); err != nil || r.h.State().Door.WantLockdown {
-		t.Fatal("lockdown engaged during evacuation")
+	if !s.Security.GasEmergency || s.Banner == nil || s.Banner.Kind != "gas" || !s.Door.WantLockdown {
+		t.Fatal("gas emergency not raised, or the lockdown was lifted")
 	}
 	for _, a := range s.Appliances {
-		if a.Kind == "heater" && a.On {
-			t.Fatal("heater still on")
+		if a.Kind == "heater" && (a.On || a.Inhibit == "") {
+			t.Fatal("heater not cut and blocked")
 		}
 		if a.Kind == "fan" && (!a.On || a.Level != 3) {
 			t.Fatal("ventilation not at max")
 		}
+	}
+	// The relay opening during the gas emergency and the lockdown is still re-locked.
+	r.frame(func(t *Telemetry) { t.Relay, t.Trigger = 1, TriggerDashboard })
+	if got := r.commands(); got != `{"cmd":"LOCK"}` {
+		t.Fatalf("door opened during lockdown + gas, sent %q", got)
+	}
+	r.frame(func(t *Telemetry) { t.Relay = 0 })
+	if err := r.h.LockDoor("dashboard"); err != nil {
+		t.Fatalf("lock refused during gas emergency: %v", err)
 	}
 }
 
@@ -343,5 +345,207 @@ func TestCmdRejectedIsNotAnUnlock(t *testing.T) {
 	r.frame(func(f *Telemetry) { f.Relay, f.Trigger = 1, TriggerCmdRejected })
 	if after := len(r.ev.Query(0, 100, "door", false)); after != before {
 		t.Fatalf("CMD_REJECTED logged as a door event")
+	}
+}
+
+// aiWorking is AI person detection that reports a recent result.
+func aiWorking() *PersonWatch {
+	p := NewPersonWatch(nil, time.Second, nil)
+	p.status.Ready, p.status.OK = true, true
+	p.at = time.Now()
+	return p
+}
+
+func armedRigWithAI(t *testing.T) *rig {
+	r := newRig(t)
+	r.h.SetPersonWatch(aiWorking())
+	r.frame(nil)
+	if r.h.WatchForPeople() {
+		t.Fatal("AI asked to watch while disarmed")
+	}
+	_ = r.h.Arm("dashboard")
+	r.h.Tick(time.Now()) // exit delay 0 -> armed
+	if !r.h.WatchForPeople() {
+		t.Fatal("AI not asked to watch while armed")
+	}
+	return r
+}
+
+var walking = []PersonBox{{X: 0.2, Y: 0.2, W: 0.2, H: 0.5, Score: 0.9, Moving: true}}
+
+func TestCameraMotionWithoutAPersonIsNoIntruder(t *testing.T) {
+	r := armedRigWithAI(t)
+	// A curtain or the sun: camera motion, the PIR quiet, the AI sees nobody.
+	r.h.OnCameraMotion(0.1)
+	for range 3 {
+		r.h.OnPersons(PersonResult{At: time.Now()})
+	}
+	if r.h.State().Security.Intruder != nil {
+		t.Fatal("intruder without a person")
+	}
+	if e := r.lastEvent(); !strings.Contains(e.Msg, "no person") {
+		t.Fatalf("last event %q", e.Msg)
+	}
+	// A person who does not move (a poster) does not count either.
+	r.h.OnPersons(PersonResult{Boxes: []PersonBox{{X: 0.2, Y: 0.2, W: 0.2, H: 0.5, Score: 0.9}}, At: time.Now()})
+	if r.h.State().Security.Intruder != nil {
+		t.Fatal("intruder from a person who is not moving")
+	}
+	// A person walking is an intruder, even where the PIR does not see.
+	r.h.OnPersons(PersonResult{Boxes: walking, At: time.Now()})
+	s := r.h.State()
+	if s.Security.Intruder == nil || !strings.Contains(s.Security.Intruder.Reason, "AI") || !s.Door.WantLockdown {
+		t.Fatalf("intruder not detected: %+v", s.Security.Intruder)
+	}
+	if s.Security.PersonAgoMs < 0 || s.Security.PersonAgoMs > 1000 {
+		t.Fatalf("person_ago_ms %d", s.Security.PersonAgoMs)
+	}
+}
+
+// PIR motion alone raises the alarm at once; when the camera AI then sees the
+// person, the intrusion gets their picture.
+func TestPIRAloneRaisesTheAlarm(t *testing.T) {
+	r := armedRigWithAI(t)
+	r.frame(func(t *Telemetry) { t.PIR = 1 })
+	s := r.h.State()
+	if s.Security.Intruder == nil || s.Security.Intruder.Reason != "PIR motion" || !s.Door.WantLockdown {
+		t.Fatalf("intruder %+v, lockdown %v", s.Security.Intruder, s.Door.WantLockdown)
+	}
+	r.h.OnPersons(PersonResult{Boxes: walking, At: time.Now()})
+	if i := r.h.State().Security.Intruder; !strings.Contains(i.Reason, "person seen by the camera AI") {
+		t.Fatalf("reason %q", i.Reason)
+	}
+	if e := r.lastEvent(); !strings.Contains(e.Msg, "the AI sees a person") {
+		t.Fatalf("last event %q", e.Msg)
+	}
+}
+
+// The owner walking out passes the PIR during the exit delay: not an intruder.
+// Motion after the house armed is.
+func TestPIRFromTheExitDelayIsNotAnIntruder(t *testing.T) {
+	r := newRig(t)
+	r.frame(nil)
+	r.h.cfg.ExitDelay = time.Minute
+	_ = r.h.Arm("dashboard")
+	r.frame(func(t *Telemetry) { t.PIR = 1 })
+	r.frame(func(t *Telemetry) { t.PIR = 0 })
+	time.Sleep(time.Millisecond)
+	r.h.mu.Lock()
+	r.h.armAt = time.Now() // the exit delay ends now, 1 ms after the PIR
+	r.h.mu.Unlock()
+	r.h.Tick(time.Now())
+	if s := r.h.State(); !s.Security.Armed || s.Security.Intruder != nil {
+		t.Fatalf("armed %v, intruder %+v", s.Security.Armed, s.Security.Intruder)
+	}
+	r.frame(func(t *Telemetry) { t.PIR = 1 })
+	if r.h.State().Security.Intruder == nil {
+		t.Fatal("PIR motion while armed did not raise the alarm")
+	}
+}
+
+func TestPersonsSeenWhileDisarmedAreIgnored(t *testing.T) {
+	r := newRig(t)
+	r.h.SetPersonWatch(aiWorking())
+	r.frame(nil)
+	r.h.OnPersons(PersonResult{Boxes: walking, At: time.Now()}) // someone at home, live view open
+	if r.h.State().Security.Intruder != nil {
+		t.Fatal("intruder while disarmed")
+	}
+	_ = r.h.Arm("dashboard")
+	r.h.Tick(time.Now())
+	r.h.OnCameraMotion(0.1)
+	if r.h.State().Security.Intruder != nil {
+		t.Fatal("a person seen before arming counted as an intruder")
+	}
+}
+
+// The AI starts with the exit delay, so the first check after arming already
+// has a fresh answer instead of falling back to the PIR + camera rule.
+func TestAIWatchesFromTheExitDelay(t *testing.T) {
+	r := newRig(t)
+	r.frame(nil)
+	if r.h.WatchForPeople() {
+		t.Fatal("AI wanted while at home")
+	}
+	r.h.cfg.ExitDelay = time.Minute
+	if err := r.h.Arm("dashboard"); err != nil {
+		t.Fatal(err)
+	}
+	r.h.Tick(time.Now())
+	if r.h.State().Security.Armed || !r.h.WatchForPeople() {
+		t.Fatal("want: not armed yet, AI already looking")
+	}
+	if err := r.h.Disarm("4321", "dashboard"); err != nil {
+		t.Fatal(err)
+	}
+	if r.h.WatchForPeople() {
+		t.Fatal("AI still wanted after disarm")
+	}
+}
+
+// The fire alarm: 3 readings at or above the limit raise it, armed or not. It
+// cuts the heating and does not touch the door; ~5 s of normal readings end it.
+func TestHighTemperatureRaisesTheFireAlarm(t *testing.T) {
+	r := newRig(t)
+	r.h.cfg.TempAlarmAbove = 40
+	r.frame(nil)
+	r.commands()
+	hot, cool := 45.0, 25.0
+	r.frame(func(t *Telemetry) { t.Temp = &hot })
+	r.frame(nil)
+	if r.h.State().Security.HeatAlarm {
+		t.Fatal("alarm after 2 readings")
+	}
+	r.frame(nil)
+	s := r.h.State()
+	if !s.Security.HeatAlarm || s.Banner == nil || s.Banner.Kind != "heat" || s.Sensors.TempLevel != "alarm" || s.Sensors.TempAbove != 40 {
+		t.Fatalf("fire alarm not raised: %+v %+v", s.Security, s.Banner)
+	}
+	for _, a := range s.Appliances {
+		if a.Kind == "heater" && (a.On || a.Inhibit != "high temperature") {
+			t.Fatalf("heater %+v", a)
+		}
+	}
+	if got := r.commands(); got != "" {
+		t.Fatalf("sent %q", got)
+	}
+	r.h.mu.Lock()
+	r.h.heatStart = time.Now().Add(-time.Minute)
+	r.h.mu.Unlock()
+	r.frame(func(t *Telemetry) { t.Temp = &cool })
+	for range 19 {
+		r.frame(nil)
+	}
+	if s := r.h.State(); s.Security.HeatAlarm || s.Sensors.TempLevel != "ok" {
+		t.Fatal("fire alarm did not end")
+	}
+}
+
+// Gas and fire both block the heating: the end of one alarm keeps it blocked
+// while the other lasts.
+func TestHeaterStaysBlockedWhileAnyAlarmLasts(t *testing.T) {
+	a := NewAppliances()
+	heater := func() Appliance {
+		list, _ := a.Snapshot()
+		for _, x := range list {
+			if x.Kind == "heater" {
+				return x
+			}
+		}
+		t.Fatal("no heater")
+		return Appliance{}
+	}
+	a.GasEmergency(true)
+	a.HeatAlarm(true)
+	if h := heater(); h.On || h.Inhibit != "gas emergency, high temperature" {
+		t.Fatalf("heater %+v", h)
+	}
+	a.HeatAlarm(false)
+	if h := heater(); h.Inhibit != "gas emergency" {
+		t.Fatalf("heater %+v", h)
+	}
+	a.GasEmergency(false)
+	if h := heater(); h.Inhibit != "" {
+		t.Fatalf("heater %+v", h)
 	}
 }

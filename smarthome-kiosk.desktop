@@ -1,0 +1,6 @@
+[Desktop Entry]
+Type=Application
+Name=Smart home kiosk
+Comment=Dashboard full screen on the 7" touchscreen
+Exec=/home/admin/aciee/HackAtlonACIEE/kiosk.sh
+X-GNOME-Autostart-enabled=true

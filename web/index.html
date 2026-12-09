@@ -42,7 +42,7 @@
           <button class="btn" id="btn-lock">Lock</button>
         </div>
       </div>
-      <div class="card tile"><div class="label">Temperature</div><div class="val" id="s-temp">—</div><div class="sub" id="s-temp-sub">DHT11</div></div>
+      <div class="card tile" id="temp-tile"><div class="label">Temperature</div><div class="val" id="s-temp">—</div><div class="sub" id="s-temp-sub">DHT11</div></div>
       <div class="card tile"><div class="label">Humidity</div><div class="val" id="s-hum">—</div><div class="sub">relative</div></div>
       <div class="card tile" id="gas-tile"><div class="label">Gas</div><div class="val" id="s-gas">—</div><div class="sub" id="s-gas-sub">sensor</div></div>
       <div class="card tile" id="motion-tile"><div class="label">Motion</div><div class="val" id="s-motion">—</div><div class="sub" id="s-motion-sub">PIR · camera</div></div>
@@ -107,10 +107,14 @@
     <div class="cam-wrap">
       <div class="cam-view">
         <img id="cam-img" alt="camera">
+        <div class="cam-boxes" id="cam-boxes"></div>
         <div class="cam-status" id="cam-status">camera …</div>
       </div>
       <div class="cam-side">
-        <div class="label">Motion score</div>
+        <div class="label">AI person detection</div>
+        <div class="ai-state" id="ai-state">—</div>
+        <div class="sub" id="ai-sub">—</div>
+        <div class="label mt">Motion score</div>
         <div class="bar tall"><i id="cam-score"></i></div>
         <div class="sub" id="cam-score-txt">—</div>
         <div class="label mt">Snapshots</div>
