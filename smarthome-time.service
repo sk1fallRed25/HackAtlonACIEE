@@ -1,0 +1,15 @@
+# Sets the clock over HTTPS at boot when NTP is blocked (see settime.sh).
+[Unit]
+Description=Set the clock over HTTPS when NTP cannot sync
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/home/admin/aciee/HackAtlonACIEE/settime.sh
+# No network yet (Wi-Fi still connecting): try again.
+Restart=on-failure
+RestartSec=15
+
+[Install]
+WantedBy=multi-user.target
