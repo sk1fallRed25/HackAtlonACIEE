@@ -1,0 +1,261 @@
+package main
+
+import (
+	"bytes"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+type rig struct {
+	t    *testing.T
+	h    *Home
+	v    Verifier
+	ev   *EventLog
+	mu   sync.Mutex
+	sent []string
+	seq  uint32
+	tele Telemetry
+}
+
+func newRig(t *testing.T) *rig {
+	dir := t.TempDir()
+	ev, err := OpenEventLog(filepath.Join(dir, "events.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(ev.Close)
+	users, _ := OpenUserStore(filepath.Join(dir, "users.json"))
+	if _, err := users.Add("Ana", "A1B2C3D4"); err != nil {
+		t.Fatal(err)
+	}
+	v, _ := NewVerifier("xor8", "3c")
+	r := &rig{t: t, v: v, ev: ev}
+	tc, hm := 21.0, 40.0
+	r.tele = Telemetry{Temp: &tc, Hum: &hm, Gas: 150, RFID: "NONE", Trigger: TriggerInit}
+	r.h = NewHome(HomeConfig{UnlockMs: 5000, ExitDelay: 0, RFIDAuthority: "pi", PINHash: HashPIN("4321")},
+		v, users, ev, NewAppliances(), nil, func(c Command) error {
+			r.mu.Lock()
+			r.sent = append(r.sent, strings.TrimSpace(string(c.Encode())))
+			r.mu.Unlock()
+			return nil
+		}, func() {})
+	r.h.OnConnect(true, nil)
+	return r
+}
+
+// frame sends the next telemetry frame after applying fn.
+func (r *rig) frame(fn func(*Telemetry)) string {
+	r.seq++
+	if fn != nil {
+		fn(&r.tele)
+	}
+	r.tele.Seq = r.seq
+	return r.h.handle(EncodeFrame(r.tele, r.v), "test")
+}
+
+func (r *rig) commands() string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	s := strings.Join(r.sent, " ")
+	r.sent = nil
+	return s
+}
+
+func (r *rig) lastEvent() Event {
+	return r.ev.Query(0, 1, "", false)[0]
+}
+
+func TestReplayAndSpoofRejected(t *testing.T) {
+	r := newRig(t)
+	r.frame(nil)
+	good := EncodeFrame(r.tele, r.v)
+	if got := r.frame(nil); got != "accepted" {
+		t.Fatal(got)
+	}
+	if got := r.h.handle(good, "attacker"); !strings.Contains(got, "replay") {
+		t.Fatalf("replay: %s", got)
+	}
+	forged := bytes.Replace(EncodeFrame(Telemetry{Seq: 99, RFID: "NONE", Trigger: "INIT"}, r.v), []byte(`"relay":0`), []byte(`"relay":1`), 1)
+	if got := r.h.handle(forged, "attacker"); !strings.Contains(got, "signature") {
+		t.Fatalf("spoof: %s", got)
+	}
+	for _, kind := range []string{"replay", "spoof"} {
+		if v, err := r.h.SecurityTest(kind); err != nil || !strings.HasPrefix(v, "rejected") {
+			t.Fatalf("self-test %s: %s %v", kind, v, err)
+		}
+	}
+	st := r.h.State().Link.Stats
+	if st.Replays != 2 || st.BadSig != 2 {
+		t.Fatalf("stats %+v", st)
+	}
+}
+
+func TestDashboardUnlockWaitsForArduino(t *testing.T) {
+	r := newRig(t)
+	r.frame(nil)
+	if err := r.h.UnlockDoor("dashboard", 0); err != nil {
+		t.Fatal(err)
+	}
+	if got := r.commands(); got != `{"cmd":"UNLOCK","ms":5000}` {
+		t.Fatalf("sent %s", got)
+	}
+	if s := r.h.State(); s.Door.Relay != 0 || s.Door.Pending == nil {
+		t.Fatal("dashboard must not assume the door opened")
+	}
+	r.frame(func(t *Telemetry) { t.Relay, t.Trigger = 1, TriggerDashboard })
+	e := r.lastEvent()
+	if e.Kind != "door" || e.Data["trigger"] != TriggerDashboard || e.Data["requested_by"] != TriggerDashboard {
+		t.Fatalf("event %+v", e)
+	}
+	if r.h.State().Door.Pending != nil {
+		t.Fatal("pending not cleared")
+	}
+}
+
+func TestUnconfirmedCommandIsReported(t *testing.T) {
+	r := newRig(t)
+	r.frame(nil)
+	_ = r.h.UnlockDoor("dashboard", 0)
+	r.h.mu.Lock()
+	r.h.pending.At = time.Now().Add(-4 * time.Second)
+	r.h.teleAt = time.Now()
+	r.h.mu.Unlock()
+	r.h.Tick(time.Now())
+	if e := r.lastEvent(); !strings.Contains(e.Msg, "not confirmed") {
+		t.Fatalf("event %q", e.Msg)
+	}
+}
+
+func TestRFIDKnownTagAttributedAndFallback(t *testing.T) {
+	r := newRig(t)
+	r.frame(nil)
+	r.frame(func(t *Telemetry) { t.RFID = "A1B2C3D4" })
+	// Arduino did not unlock by itself within 800 ms -> hub sends UNLOCK.
+	r.h.mu.Lock()
+	r.h.fallback.At = time.Now().Add(-time.Second)
+	r.h.mu.Unlock()
+	r.h.Tick(time.Now())
+	if got := r.commands(); got != `{"cmd":"UNLOCK","ms":5000}` {
+		t.Fatalf("sent %q", got)
+	}
+	r.frame(func(t *Telemetry) { t.RFID, t.Relay, t.Trigger = "NONE", 1, TriggerDashboard })
+	if e := r.lastEvent(); e.Data["user"] != "Ana" {
+		t.Fatalf("unlock not attributed: %+v", e)
+	}
+}
+
+func TestRFIDGuardianRelocksUnknownTag(t *testing.T) {
+	r := newRig(t)
+	r.frame(nil)
+	r.frame(func(t *Telemetry) { t.RFID = "FFFF0000" })
+	r.frame(func(t *Telemetry) { t.Relay, t.Trigger = 1, TriggerRFID })
+	if got := r.commands(); got != `{"cmd":"LOCK"}` {
+		t.Fatalf("sent %q", got)
+	}
+	if r.h.State().Banner == nil {
+		t.Fatal("expected alert banner")
+	}
+}
+
+func TestThreeUnknownTagsTriggerLockdown(t *testing.T) {
+	r := newRig(t)
+	r.frame(nil)
+	for _, tag := range []string{"11111111", "22222222", "33333333"} {
+		r.frame(func(t *Telemetry) { t.RFID = tag })
+		r.frame(func(t *Telemetry) { t.RFID = "NONE" })
+	}
+	if got := r.commands(); got != `{"cmd":"LOCKDOWN","val":1}` {
+		t.Fatalf("sent %q", got)
+	}
+	// Even a valid user is refused during lockdown.
+	r.frame(func(t *Telemetry) { t.RFID = "A1B2C3D4" })
+	if s := r.h.State(); s.Door.LastScan.Granted {
+		t.Fatal("access granted during lockdown")
+	}
+	if err := r.h.UnlockDoor("dashboard", 0); err == nil {
+		t.Fatal("dashboard unlock allowed during lockdown")
+	}
+	if err := r.h.SetLockdown(false, "0000", "dashboard"); err == nil {
+		t.Fatal("wrong PIN accepted")
+	}
+	if err := r.h.SetLockdown(false, "4321", "dashboard"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestGasEmergencyIsNeverRelocked(t *testing.T) {
+	r := newRig(t)
+	r.frame(nil)
+	r.frame(func(t *Telemetry) { t.Gas, t.Relay, t.Trigger = 700, 1, TriggerGasEmergency })
+	s := r.h.State()
+	if !s.Security.GasEmergency || s.Banner == nil {
+		t.Fatal("gas emergency not raised")
+	}
+	if err := r.h.LockDoor("dashboard"); err == nil {
+		t.Fatal("lock allowed during gas emergency")
+	}
+	for _, a := range s.Appliances {
+		if a.Kind == "heater" && a.On {
+			t.Fatal("heater still on")
+		}
+		if a.Kind == "fan" && (!a.On || a.Level != 3) {
+			t.Fatal("ventilation not at max")
+		}
+	}
+	if got := r.commands(); got != "" {
+		t.Fatalf("unexpected commands %q", got)
+	}
+}
+
+func TestIntruderNeedsArmedAndPIR(t *testing.T) {
+	r := newRig(t)
+	r.frame(nil)
+	r.frame(func(t *Telemetry) { t.PIR = 1 })
+	if r.h.State().Security.Intruder != nil {
+		t.Fatal("intruder while disarmed")
+	}
+	_ = r.h.Arm("dashboard")
+	r.h.Tick(time.Now()) // exit delay 0 -> armed
+	r.frame(func(t *Telemetry) { t.PIR = 1 })
+	s := r.h.State()
+	if s.Security.Intruder == nil || !s.Door.WantLockdown {
+		t.Fatal("intruder not detected (camera unavailable -> PIR only)")
+	}
+	// Valid tag of a user does not open during lockdown, PIN disarm works.
+	if err := r.h.Disarm("4321", "dashboard"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestEnrollRegistersNextTag(t *testing.T) {
+	r := newRig(t)
+	r.frame(nil)
+	if err := r.h.StartEnroll("Mihai", "4321"); err != nil {
+		t.Fatal(err)
+	}
+	r.frame(func(t *Telemetry) { t.RFID = "CAFE0001" })
+	if u, ok := r.h.users.ByTag("CAFE0001"); !ok || u.Name != "Mihai" {
+		t.Fatal("tag not enrolled")
+	}
+}
+
+func TestSplitJPEG(t *testing.T) {
+	data, err := os.ReadFile("testdata/two_frames.mjpg")
+	if err != nil {
+		t.Skip("no sample")
+	}
+	n := 0
+	_ = splitJPEG(bytes.NewReader(data), func(f []byte) {
+		if f[0] != 0xFF || f[1] != 0xD8 || f[len(f)-1] != 0xD9 {
+			t.Fatal("bad frame boundaries")
+		}
+		n++
+	})
+	if n != 2 {
+		t.Fatalf("got %d frames", n)
+	}
+}
