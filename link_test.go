@@ -44,11 +44,12 @@ func TestLinkSpacesCommands(t *testing.T) {
 	go l.Run(ctx)
 	<-connected
 
-	// What the hub sends at a gas emergency during lockdown.
+	// Two commands back to back: lockdown released from the dashboard, then a
+	// resident's tag.
 	if err := l.Send(CmdLockdown(false)); err != nil {
 		t.Fatal(err)
 	}
-	if err := l.Send(CmdUnlock(60000, TriggerGasEmergency)); err != nil {
+	if err := l.Send(CmdUnlock(5000, TriggerRFID)); err != nil {
 		t.Fatal(err)
 	}
 	time.Sleep(3 * CommandGap)

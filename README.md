@@ -71,14 +71,16 @@ go build -o bin/api ./cmd/api
 
 Everything that runs on the Pi lives in this folder as one Go program (`package main`):
 it talks to the Arduino MEGA over USB serial, makes every security decision locally (no cloud),
-runs camera intruder detection, simulates the appliances and serves the touchscreen dashboard.
+runs camera intruder detection with on-device AI person detection, simulates the appliances and serves the touchscreen dashboard.
 
 | File | What it does |
 |---|---|
 | `protocol.go` | Telemetry parsing, signature check (`fnv16` / `hmac`), signed command encoding |
 | `link.go` | Serial port (raw 115200 8N1), auto-reconnect, commands queued ≥ 100 ms apart |
-| `home.go` | The brain: anti-replay, relay audit log, RFID access, lockdown, gas, intruder fusion, PIN |
+| `home.go` | The brain: anti-replay, relay audit log, RFID access, lockdown, gas and fire alarms, intruder detection, PIN |
 | `camera.go` | `rpicam-vid` MJPEG → live view + motion detection + snapshots |
+| `person.go`, `person_model.go` | AI person detection on the camera (YOLOX-nano): when it runs, pre/post-processing |
+| `nn.go`, `onnx.go` | A small pure-Go neural network runner and ONNX model reader (no external library) |
 | `appliances.go` | Mock lights / AC / heating / ventilation, simulated against the real temperature |
 | `users.go`, `events.go` | Residents + RFID tags (`data/users.json`), audit log (`data/events.jsonl`) |
 | `server.go`, `web/` | Dashboard (800×480 touch UI, embedded in the binary) + JSON/SSE API |
@@ -92,8 +94,27 @@ SMARTHOME_PIN=4321 SMARTHOME_SIG_KEY='<SHARED_SECRET from secret.h>' ./bin/smart
 SMARTHOME_PIN=4321 ./bin/smarthome -sim         # no hardware: simulated Arduino
 ```
 
-Open http://127.0.0.1:8080. On the touchscreen: `sudo apt install -y chromium`, then `./kiosk.sh`.
-At boot: see `smarthome.service`. `./bin/smarthome -h` lists every option.
+Open http://127.0.0.1:8080. `./bin/smarthome -h` lists every option.
+
+## Run at boot (Pi)
+
+```bash
+go build -o bin/smarthome . && mkdir -p data
+./setup-ai.sh                                                       # AI person detection model (3.6 MB)
+sudo install -m 600 smarthome.env.example /etc/smarthome.env      # then: sudo nano /etc/smarthome.env
+sudo cp smarthome.service smarthome-time.service /etc/systemd/system/
+sudo systemctl daemon-reload && sudo systemctl enable --now smarthome-time smarthome
+sudo apt install -y chromium
+mkdir -p ~/.config/autostart && cp smarthome-kiosk.desktop ~/.config/autostart/
+```
+
+* `/etc/smarthome.env` holds the PIN, the shared secret and the listen address (root only, never in git).
+  Set `SMARTHOME_ADDR=0.0.0.0:8080` when the mobile app needs access.
+* `smarthome-time.service` runs `settime.sh`: on networks that block NTP it sets the clock from the `Date`
+  header of an HTTPS server, so the audit log has the right times. Check with `date`.
+* The kiosk (`kiosk.sh`) opens the dashboard full screen at login, once the hub answers. Exit with Alt+F4.
+* After `git pull`: `go build -o bin/smarthome . && sudo systemctl restart smarthome`. Logs: `journalctl -u smarthome -f`.
+  The kiosk reloads itself when the new hub serves other dashboard files: no F5 needed.
 
 Note: `go test -race` does not work on this Pi's kernel (39-bit address space), use `go test ./...`.
 
@@ -103,11 +124,38 @@ Note: `go test -race` does not work on this Pi's kernel (39-bit address space), 
 2. Tap the tag: the sketch reports `RFID_DETECTED`, the hub checks the user list and sends `UNLOCK` → *Access granted: Ana*, then *Door UNLOCKED — RFID_GUARDIAN · Ana* once the Arduino reports `relay:1`.
 3. **Unlock** button: the card shows *waiting for Arduino…*. It turns green only when the Arduino reports `relay:1, trigger:DASHBOARD_UI`.
 4. Three unknown tags within a minute → automatic **LOCKDOWN** (RFID and dashboard unlock refused, PIN to release).
-5. **Arm (Away)** → after the exit delay, PIR + camera motion → **INTRUDER**: snapshot, lockdown, all lights on.
-6. Gas emergency (sketch trigger `GAS_EMERGENCY` or 3 readings below 100) → red screen, heating cut and blocked, ventilation at max, lockdown lifted, the hub unlocks the door (re-sent every 50 s) and refuses to lock it.
+5. **Camera** tab: the AI draws a box around each person (red = moving) and shows the time per detection.
+   **Arm (Away)** → after the exit delay, PIR motion or a person the camera AI sees moving → **INTRUDER**: snapshot,
+   lockdown, all lights on. Camera motion without a person (a curtain, the sun) is only logged.
+6. Gas emergency (sketch trigger `GAS_EMERGENCY` or 3 readings below 100) → red screen, heating cut and blocked, ventilation at max.
+   The door is **not** opened and the lockdown stays: a gas sensor anyone can reach from outside must not unlock the house.
+   Fire alarm: 3 readings at or above 40 °C (`-temp-alarm-above`, the DHT11 reads up to 50 °C) → *HIGH TEMPERATURE* screen,
+   heating cut and blocked. Both alarms work armed or not.
 7. **Security → Test: replay attack / forged frame**: injects attacks into the live pipeline and shows them rejected.
 
 In `-sim` mode the Security tab has buttons to scan demo tags, trigger PIR and a gas leak.
+
+## AI person detection (camera)
+
+The camera alone cannot tell a burglar from a cat, a shadow or a curtain. The hub therefore runs a small
+neural network on every camera frame it needs to judge: **YOLOX-nano** (Megvii, Apache-2.0, 0.9 M parameters,
+trained on COCO), which finds people and where they are.
+
+* **All on the Pi, in Go.** `nn.go` runs the model on the CPU in pure Go (convolutions, SiLU, pooling, …);
+  `onnx.go` reads the `.onnx` file. No Python, no ONNX Runtime, no cloud: no image leaves the Pi.
+  (Debian's ONNX Runtime crashes on the Pi 4's CPU: it needs ARMv8.2 instructions the Cortex-A72 lacks.)
+* **Speed**: about 0.3 s per frame on 2 of the 4 cores. The model runs at the camera's 4:3 shape (416×320).
+* **When it runs**: only in AWAY mode, from the exit delay on so it has an answer the moment the house arms
+  (every second, at once when the PIR or the camera reports motion), or while someone has the Camera tab open
+  (for the boxes). At home it costs nothing.
+* **Intruder rule** while armed: **PIR motion**, or **a person the AI sees moving** (motion inside the person's box,
+  so a poster or a photo does not count) → alarm. PIR motion from the exit delay (the owner leaving) does not count.
+  When the PIR raised the alarm, the AI's picture of the person is added as soon as it sees them.
+  Camera motion without a person is logged with a snapshot, not alarmed.
+* **Setup**: `./setup-ai.sh` downloads the model into `ai/` (checked against its SHA-256). Without it the hub
+  runs as before and the dashboard says why the AI is off.
+* Options: `-person-model` (`""` turns it off), `-person-threshold 0.5`, `-ai-threads 2`.
+* Test on your own photos: `PERSON_MODEL=ai/yolox_nano.onnx PERSON_IMAGES=a.jpg,b.jpg go test -run TestPersonModel -v .`
 
 ## Security design
 
@@ -117,7 +165,8 @@ In `-sim` mode the Security tab has buttons to scan demo tags, trigger PIR and a
 * **Anti-replay**: `seq` must increase. A reset is accepted only as a real reboot (seq ≤ 3 after a silent gap ≥ 0.8 s) or when the port is reopened.
 * **The dashboard never assumes**: buttons only send commands; the state shown is always what the Arduino reports. Unconfirmed commands are logged after 3 s.
 * **Every relay activation is logged** with time, `trigger`, who asked for it (dashboard / RFID user) and latency.
-* **RFID authority = the Pi**: the sketch only reports the tag; the hub decides with its user list and sends `UNLOCK` with `"src":"RFID_GUARDIAN"`. If the relay opens with trigger `RFID_GUARDIAN` without a granted scan (or during lockdown), the hub sends `LOCK` and raises an alert. A gas evacuation is never overridden.
+* **RFID authority = the Pi**: the sketch only reports the tag; the hub decides with its user list and sends `UNLOCK` with `"src":"RFID_GUARDIAN"`. If the relay opens with trigger `RFID_GUARDIAN` without a granted scan (or during lockdown), the hub sends `LOCK` and raises an alert.
+* **Gas and fire never open the door**: a sensor anyone can reach from outside (gas blown at it, a lighter under it) must not be a way in. The hub sends no `UNLOCK` for them and keeps the lockdown; the sketch refuses every `UNLOCK` during lockdown, with no exception.
 * **PIN** (hashed with SHA-256, constant-time compare, 5 tries then a 1-minute block) for disarm, lockdown release and user management.
 * **HTTP**: loopback (the kiosk) is trusted; other clients need `Authorization: Bearer <data/api_token>`. POSTs need the `X-Smarthome: 1` header (CSRF guard). Strict CSP, no third-party resources. Listens on 127.0.0.1 by default.
 
@@ -128,7 +177,7 @@ Start with `-addr 0.0.0.0:8080` and send the token from `data/api_token`.
 | Method | Path | Body |
 |---|---|---|
 | GET | `/api/state` | full live state |
-| GET | `/api/stream` | Server-Sent Events: `state` and `event` |
+| GET | `/api/stream` | Server-Sent Events: `hello` (version of the dashboard files), `state` and `event` |
 | GET | `/api/alerts?since=<id>` | alerts only (poll for push notifications) |
 | GET | `/api/events?since=&limit=&kind=` | audit log |
 | POST | `/api/door/unlock` / `/api/door/lock` | `{"ms":5000}` optional |
@@ -143,7 +192,8 @@ Start with `-addr 0.0.0.0:8080` and send the token from `data/api_token`.
   sketch (same folder in the Arduino IDE), set your own value, and put the same value in `SMARTHOME_SIG_KEY` on the Pi
   (for example in `mise.local.toml`, also ignored). Never commit the real secret.
 * **Commands** are read from USB (`Serial`) and `Serial1`. Only signed, fresh commands are executed (see Security design);
-  the sketch reports `src` (`RFID_GUARDIAN`, `GAS_EMERGENCY`, otherwise `DASHBOARD_UI`) as the trigger of an unlock.
+  the sketch reports `src` (`RFID_GUARDIAN`, otherwise `DASHBOARD_UI`) as the trigger of an unlock. During lockdown it
+  refuses every `UNLOCK`.
 * **RFID**: the tag is reported once (`latestRfid` goes back to `NONE` right after), so the same tag tapped twice counts twice.
 * The sketch and the hub must be updated together: a hub that signs commands needs a sketch that checks them, and the
   other way round.

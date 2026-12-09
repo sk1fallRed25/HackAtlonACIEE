@@ -198,6 +198,8 @@ function renderSensors(s) {
   const x = s.sensors;
   if (!x) return;
   setText('s-temp', x.t == null ? '—' : x.t.toFixed(1) + '°C');
+  setText('s-temp-sub', 'DHT11' + (x.temp_alarm_above ? ` · alarm ≥ ${x.temp_alarm_above}°C` : ''));
+  $('temp-tile').classList.toggle('alarm', x.temp_level === 'alarm');
   setText('s-hum', x.h == null ? '—' : x.h.toFixed(0) + '%');
   // MQ module: ~1017 in clean air, drops below the alarm level with gas.
   const leak = x.gas_level === 'emergency';
@@ -206,9 +208,12 @@ function renderSensors(s) {
   $('gas-tile').classList.toggle('alarm', leak);
   const pirNow = x.pir === 1;
   const camNow = s.camera.motion;
-  setText('s-motion', pirNow || camNow ? 'MOTION' : 'clear');
-  $('motion-tile').classList.toggle('active', pirNow || camNow);
-  setText('s-motion-sub', `PIR ${pirNow ? '●' : '○'} · camera ${!s.camera.enabled ? 'off' : s.camera.ok ? (camNow ? '●' : '○') : 'n/a'}`);
+  const ai = aiView(s);
+  const personNow = ai.persons.length > 0;
+  setText('s-motion', personNow ? 'PERSON' : pirNow || camNow ? 'MOTION' : 'clear');
+  $('motion-tile').classList.toggle('active', pirNow || camNow || personNow);
+  setText('s-motion-sub', `PIR ${pirNow ? '●' : '○'} · cam ${!s.camera.enabled ? 'off' : s.camera.ok ? (camNow ? '●' : '○') : 'n/a'}` +
+    (ai.looking ? ` · AI ${personNow ? '●' : '○'}` : ''));
 }
 
 function renderMode(s) {
@@ -217,7 +222,8 @@ function renderMode(s) {
   card.classList.toggle('away', sec.mode === 'AWAY');
   card.classList.toggle('armed', sec.armed);
   setText('mode-state', sec.mode === 'AWAY' ? (sec.armed ? 'ARMED' : 'ARMING') : 'HOME');
-  setText('mode-sub', sec.mode === 'AWAY' ? (sec.armed ? 'PIR + camera watching' : `leave now · ${sec.arm_in_s}s`) : 'intruder detection off');
+  const watch = s.ai && s.ai.ready ? 'PIR + camera AI watching' : 'PIR + camera watching';
+  setText('mode-sub', sec.mode === 'AWAY' ? (sec.armed ? watch : `leave now · ${sec.arm_in_s}s`) : 'intruder detection off');
   setText('btn-mode', sec.mode === 'AWAY' ? 'Disarm (PIN)' : 'Arm (Away)');
 }
 
@@ -229,7 +235,8 @@ function renderSecurity(s) {
   const i = s.security.intruder;
   setText('intr-state', i ? 'INTRUDER' : s.security.armed ? 'watching' : 'idle');
   $('intr-state').style.color = i ? 'var(--bad)' : '';
-  setText('intr-sub', i ? `${fmtTime(i.at)} · ${i.reason}` : 'PIR + camera fusion, only while AWAY');
+  const rule = s.ai && s.ai.ready ? 'PIR motion or a person on camera (AI), only while AWAY' : 'PIR motion, only while AWAY';
+  setText('intr-sub', i ? `${fmtTime(i.at)} · ${i.reason}` : rule);
   const snap = $('intr-snap');
   if (i && i.snapshot) { if (!snap.src.endsWith(i.snapshot)) snap.src = '/api/snapshots/' + i.snapshot; snap.classList.remove('hidden'); }
   else snap.classList.add('hidden');
@@ -361,6 +368,61 @@ function renderCamera(s) {
   bar.style.width = pct + '%';
   bar.style.background = c.motion ? 'var(--bad)' : 'var(--ok)';
   setText('cam-score-txt', ((c.score || 0) * 100).toFixed(1) + '% of image changed');
+  renderAI(s);
+}
+
+// Keep the boxes on the picture when the view changes size.
+new ResizeObserver(() => { if (S) renderAI(S); }).observe($('cam-img'));
+
+// What the AI person detection says right now: persons only from a fresh result.
+function aiView(s) {
+  const a = s.ai || {};
+  const fresh = !!a.ok && a.age_ms >= 0 && a.age_ms < 2500;
+  return { a, looking: !!a.ready && !!a.active && !!a.ok, persons: fresh ? a.persons || [] : [] };
+}
+
+function renderAI(s) {
+  const { a, looking, persons } = aiView(s);
+  let state, sub;
+  if (!a.enabled) [state, sub] = ['off', 'not configured on this hub'];
+  else if (!a.ready) [state, sub] = ['off', a.error || 'loading the model…'];
+  else if (!a.active) [state, sub] = ['idle', 'runs while armed or while this view is open'];
+  else if (!looking) [state, sub] = ['…', a.error || 'waiting for camera frames'];
+  else {
+    state = persons.length === 0 ? 'nobody' : persons.length === 1 ? '1 person' : `${persons.length} people`;
+    sub = `${a.model} · ${a.infer_ms} ms · on the Pi`;
+  }
+  setText('ai-state', state);
+  setText('ai-sub', sub);
+  $('ai-state').style.color = persons.some((p) => p.moving) ? 'var(--bad)' : persons.length ? 'var(--warn)' : '';
+
+  // Boxes over the live picture. The <img> letterboxes the picture inside
+  // itself (object-fit: contain), so fit the overlay to the picture first.
+  const img = $('cam-img');
+  const box = $('cam-boxes');
+  const nw = img.naturalWidth, nh = img.naturalHeight, cw = img.clientWidth, ch = img.clientHeight;
+  if (!img.getAttribute('src') || !nw || !nh || !cw || !ch || !persons.length) {
+    if (box.childElementCount) box.replaceChildren();
+    box.dataset.key = '';
+    return;
+  }
+  const k = Math.min(cw / nw, ch / nh);
+  box.style.left = img.offsetLeft + (cw - nw * k) / 2 + 'px';
+  box.style.top = img.offsetTop + (ch - nh * k) / 2 + 'px';
+  box.style.width = nw * k + 'px';
+  box.style.height = nh * k + 'px';
+  const key = JSON.stringify(persons);
+  if (box.dataset.key === key) return;
+  box.dataset.key = key;
+  box.replaceChildren(...persons.map((p) => {
+    const b = el('div', 'pbox' + (p.moving ? ' moving' : '') + (p.y < 0.06 ? ' low' : ''));
+    b.style.left = p.x * 100 + '%';
+    b.style.top = p.y * 100 + '%';
+    b.style.width = p.w * 100 + '%';
+    b.style.height = p.h * 100 + '%';
+    b.appendChild(el('span', '', `person ${Math.round(p.score * 100)}%${p.moving ? ' · moving' : ''}`));
+    return b;
+  }));
 }
 
 function renderUsers(s) {
@@ -393,7 +455,7 @@ function renderBanner(s) {
   $('banner').classList.toggle('hidden', !b);
   if (!b || b.at === lastBannerAt) return;
   lastBannerAt = b.at;
-  $('banner-title').textContent = b.kind === 'gas' ? 'GAS EMERGENCY' : 'SECURITY ALERT';
+  $('banner-title').textContent = { gas: 'GAS EMERGENCY', heat: 'HIGH TEMPERATURE' }[b.kind] || 'SECURITY ALERT';
   $('banner-msg').textContent = b.msg;
   const img = $('banner-snap');
   img.classList.toggle('hidden', !b.snapshot);
@@ -435,12 +497,23 @@ function addEvent(e) {
 }
 
 // ------------------------------------------------------------------ boot
+// The hub names its dashboard files at the start of every stream. After an
+// update the stream reconnects to a hub with other files: load them, since
+// the kiosk has no address bar and often no keyboard.
+let webVersion = '';
 function connect() {
   const es = new EventSource('/api/stream');
+  es.addEventListener('hello', (m) => {
+    const v = JSON.parse(m.data).web;
+    if (webVersion && v !== webVersion) location.reload();
+    webVersion = v;
+  });
   es.addEventListener('state', (m) => render(JSON.parse(m.data)));
   es.addEventListener('event', (m) => addEvent(JSON.parse(m.data)));
   es.onerror = () => { $('pill-link').textContent = 'hub offline'; $('pill-link').className = 'pill bad'; };
 }
+// The address can open a tab directly, e.g. http://127.0.0.1:8080/#camera
+if (location.hash && $('tab-' + location.hash.slice(1))) showTab(location.hash.slice(1));
 fetch('/api/events?limit=300').then((r) => r.json()).then((list) => { events = list; renderLog(); }).finally(connect);
 setInterval(() => { $('clock').textContent = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }); }, 1000);
 $('clock').textContent = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });

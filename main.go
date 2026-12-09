@@ -30,12 +30,16 @@ func main() {
 		unlockMs   = flag.Int("unlock-ms", 5000, "how long UNLOCK keeps the door open")
 		exitDelay  = flag.Duration("exit-delay", 15*time.Second, "time to leave after arming AWAY mode")
 		gasBelow   = flag.Int("gas-alarm-below", 100, "raw gas reading below which gas is present (matches GAS_EMERGENCY_RAW in the sketch; 0 = only the GAS_EMERGENCY trigger)")
+		tempAbove  = flag.Float64("temp-alarm-above", 40, "fire alarm: temperature in °C at or above which it goes off (the DHT11 reads up to 50 °C; 0 = off)")
 		rfidAuth   = flag.String("rfid-authority", "pi", `"pi": the hub's user list decides and re-locks unknown tags; "arduino": trust the sketch`)
 		camOn      = flag.Bool("camera", true, "enable the Pi camera (live view + motion detection)")
 		camW       = flag.Int("cam-width", 640, "camera width")
 		camH       = flag.Int("cam-height", 480, "camera height")
 		camFPS     = flag.Int("cam-fps", 10, "camera frame rate")
 		motion     = flag.Float64("motion-threshold", 0.03, "fraction of the image that must change to count as motion")
+		personAI   = flag.String("person-model", "ai/yolox_nano.onnx", `YOLOX model for AI person detection (./setup-ai.sh downloads it; "" = off: PIR + camera motion only)`)
+		personMin  = flag.Float64("person-threshold", 0.5, "AI confidence (0-1) needed to count a person")
+		aiThreads  = flag.Int("ai-threads", 2, "CPU cores one AI detection may use (a Pi 4 has 4)")
 	)
 	flag.Parse()
 	log.SetFlags(log.Ltime | log.Lmicroseconds)
@@ -97,7 +101,7 @@ func main() {
 	send := func(c Command) error { return link.Send(c) }
 	home := NewHome(HomeConfig{
 		UnlockMs: *unlockMs, ExitDelay: *exitDelay, GasAlarmBelow: *gasBelow,
-		RFIDAuthority: *rfidAuth, PINHash: HashPIN(pin),
+		RFIDAuthority: *rfidAuth, PINHash: HashPIN(pin), TempAlarmAbove: *tempAbove,
 	}, verifier, users, events, NewAppliances(), cam, send, notify)
 
 	var simA *SimArduino
@@ -114,6 +118,17 @@ func main() {
 	if cam != nil {
 		cam.SetMotionHandler(home.OnCameraMotion)
 		go cam.Run(ctx)
+		if *personAI != "" {
+			// The model loads in the background; until then (or without it)
+			// the intruder rule is PIR + camera motion.
+			ai := NewPersonWatch(cam, time.Second, func() (Detector, error) {
+				return NewPersonDetector(*personAI, *aiThreads, *personMin, *camW, *camH)
+			})
+			ai.SetWanted(func() bool { return home.WatchForPeople() || cam.Viewers() > 0 })
+			ai.SetHandler(home.OnPersons)
+			home.SetPersonWatch(ai)
+			go ai.Run(ctx)
+		}
 	}
 	go link.Run(ctx)
 	go func() {

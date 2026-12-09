@@ -150,7 +150,7 @@ func (s *SimArduino) receive(p []byte) {
 			}
 			ms = min(ms, 60000)
 			src := TriggerDashboard
-			if c.Src == TriggerRFID || c.Src == TriggerGasEmergency {
+			if c.Src == TriggerRFID {
 				src = c.Src
 			}
 			s.relay, s.trigger, s.relockAt = 1, src, time.Now().Add(time.Duration(ms)*time.Millisecond)

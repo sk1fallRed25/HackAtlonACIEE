@@ -3,8 +3,10 @@ package main
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"slices"
+	"strings"
 	"sync"
 )
 
@@ -35,9 +37,10 @@ type AppliancePatch struct {
 }
 
 type Appliances struct {
-	mu   sync.Mutex
-	list []*Appliance
-	temp *float64
+	mu           sync.Mutex
+	list         []*Appliance
+	temp         *float64
+	heaterBlocks map[string]bool // why the heating is off and blocked (gas, high temperature)
 }
 
 func NewAppliances() *Appliances {
@@ -185,21 +188,48 @@ func (a *Appliances) Snapshot() ([]Appliance, float64) {
 }
 
 // GasEmergency switches heating off (ignition source), blocks it and runs
-// the ventilation at full speed. Returns a summary of what changed.
+// the ventilation at full speed.
 func (a *Appliances) GasEmergency(on bool) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	a.blockHeaterLocked("gas emergency", on)
 	for _, x := range a.list {
-		switch {
-		case x.Kind == "heater" && on:
-			x.On, x.Inhibit = false, "gas emergency"
-		case x.Kind == "heater":
-			x.Inhibit = ""
-		case x.Kind == "fan" && on:
+		if x.Kind == "fan" && on {
 			x.On, x.Level = true, 3
 		}
 	}
 	a.recomputeLocked()
+}
+
+// HeatAlarm switches the heating off and blocks it while the temperature is
+// at the fire alarm level.
+func (a *Appliances) HeatAlarm(on bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.blockHeaterLocked("high temperature", on)
+	a.recomputeLocked()
+}
+
+// blockHeaterLocked keeps the heating off while any reason holds: the end of
+// the gas alarm must not unblock it during a fire alarm, and the other way round.
+func (a *Appliances) blockHeaterLocked(reason string, on bool) {
+	if a.heaterBlocks == nil {
+		a.heaterBlocks = map[string]bool{}
+	}
+	if on {
+		a.heaterBlocks[reason] = true
+	} else {
+		delete(a.heaterBlocks, reason)
+	}
+	why := strings.Join(slices.Sorted(maps.Keys(a.heaterBlocks)), ", ")
+	for _, x := range a.list {
+		if x.Kind == "heater" {
+			if on {
+				x.On = false
+			}
+			x.Inhibit = why
+		}
+	}
 }
 
 // AllLights turns every light on (intruder deterrent) or off (leaving home).
