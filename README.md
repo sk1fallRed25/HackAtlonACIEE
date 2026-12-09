@@ -1,3 +1,5 @@
+# Tineti minte sa dati git pull si git push!!!
+
 **Nu folositi un folder src!!!**
 Puneti fisierele in directorul root.
 Folosim go 1.27.3. Instalam folosind https://mise.jdx.dev/.
