@@ -1,0 +1,28 @@
+# Runs the hub at boot.
+#   go build -o bin/smarthome .
+#   mkdir -p data && sudo cp smarthome.service /etc/systemd/system/ && sudo systemctl enable --now smarthome
+#   journalctl -u smarthome -f
+[Unit]
+Description=Smart home hub (Raspberry Pi)
+After=network.target
+
+[Service]
+User=admin
+Group=admin
+SupplementaryGroups=dialout video
+WorkingDirectory=/home/admin/aciee/HackAtlonACIEE
+# Change the PIN before the demo. Add -addr 0.0.0.0:8080 when the mobile app needs access.
+Environment=SMARTHOME_PIN=1234
+ExecStart=/home/admin/aciee/HackAtlonACIEE/bin/smarthome -serial auto
+Restart=always
+RestartSec=2
+
+# Hardening: the hub can only write its own data directory.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/home/admin/aciee/HackAtlonACIEE/data
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

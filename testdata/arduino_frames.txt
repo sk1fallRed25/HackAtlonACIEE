@@ -1,0 +1,12 @@
+{"seq":16,"{"seq":76,"pir":1,"t":27.8,"h":43.0,"gas":1017,"rfid":"NONE","relay":0,"trigger":"INIT","lockdown":0,"sig":"1e2e"}
+{"seq":76,"pir":1,"t":27.8,"h":43.0,"gas":1017,"rfid":"NONE","relay":0,"trigger":"INIT","lockdown":0,"sig":"1e2e"}
+{"seq":1,"pir":0,"t":null,"h":null,"gas":0,"rfid":"NONE","relay":0,"trigger":"INIT","lockdown":0,"sig":"9d22"}
+{"seq":2,"pir":1,"t":27.8,"h":43.0,"gas":1017,"rfid":"NONE","relay":0,"trigger":"INIT","lockdown":0,"sig":"fa1d"}
+{"seq":3,"pir":1,"t":27.8,"h":43.0,"gas":1017,"rfid":"NONE","relay":0,"trigger":"INIT","lockdown":0,"sig":"f21c"}
+{"seq":4,"pir":1,"t":27.8,"h":43.0,"gas":1017,"rfid":"NONE","relay":0,"trigger":"INIT","lockdown":0,"sig":"fa1b"}
+{"seq":5,"pir":1,"t":27.8,"h":43.0,"gas":1017,"rfid":"NONE","relay":0,"trigger":"INIT","lockdown":0,"sig":"f21a"}
+{"seq":6,"pir":1,"t":27.8,"h":43.0,"gas":1017,"rfid":"NONE","relay":0,"trigger":"INIT","lockdown":0,"sig":"0219"}
+{"seq":7,"pir":1,"t":27.8,"h":43.0,"gas":1017,"rfid":"NONE","relay":0,"trigger":"INIT","lockdown":0,"sig":"fa18"}
+{"seq":8,"pir":1,"t":27.8,"h":43.0,"gas":1017,"rfid":"NONE","relay":0,"trigger":"INIT","lockdown":0,"sig":"d217"}
+{"seq":9,"pir":0,"t":27.8,"h":43.0,"gas":1017,"rfid":"NONE","relay":0,"trigger":"INIT","lockdown":0,"sig":"d017"}
+{"seq":10,"pir":0,"t":27.8,"h":43.0,"gas":1017,"rfid":"NONE","relay":0,"trigger":"INIT","lockdown":0,"sig":"222f"}

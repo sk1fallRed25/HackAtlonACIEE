@@ -64,3 +64,83 @@ go build -o bin/api ./cmd/api
 ```bash
 # macOS / Linux
 ./bin/app
+
+---
+
+# Smart home hub (Raspberry Pi)
+
+Everything that runs on the Pi lives in this folder as one Go program (`package main`):
+it talks to the Arduino MEGA over USB serial, makes every security decision locally (no cloud),
+runs camera intruder detection, simulates the appliances and serves the touchscreen dashboard.
+
+| File | What it does |
+|---|---|
+| `protocol.go` | Telemetry parsing, signature check (`xor8` / `hmac`), command encoding |
+| `link.go` | Serial port (raw 115200 8N1), auto-reconnect |
+| `home.go` | The brain: anti-replay, relay audit log, RFID access, lockdown, gas, intruder fusion, PIN |
+| `camera.go` | `rpicam-vid` MJPEG → live view + motion detection + snapshots |
+| `appliances.go` | Mock lights / AC / heating / ventilation, simulated against the real temperature |
+| `users.go`, `events.go` | Residents + RFID tags (`data/users.json`), audit log (`data/events.jsonl`) |
+| `server.go`, `web/` | Dashboard (800×480 touch UI, embedded in the binary) + JSON/SSE API |
+| `sim.go` | Simulated Arduino, so the hub can be developed and demoed without the hardware |
+
+## Run
+
+```bash
+go build -o bin/smarthome .
+SMARTHOME_PIN=4321 ./bin/smarthome              # real Arduino on /dev/ttyACM*
+SMARTHOME_PIN=4321 ./bin/smarthome -sim         # no hardware: simulated Arduino
+```
+
+Open http://127.0.0.1:8080. On the touchscreen: `sudo apt install -y chromium`, then `./kiosk.sh`.
+At boot: see `smarthome.service`. `./bin/smarthome -h` lists every option.
+
+Note: `go test -race` does not work on this Pi's kernel (39-bit address space), use `go test ./...`.
+
+## Demo script
+
+1. **Users → Add user**: type a name, admin PIN, tap the tag on the reader. The tag is now that user's key.
+2. Tap the tag: *Access granted: Ana*, then *Door UNLOCKED — trigger RFID_GUARDIAN · Ana* once the Arduino reports `relay:1`.
+3. **Unlock** button: the card shows *waiting for Arduino…*. It turns green only when the Arduino reports `relay:1, trigger:DASHBOARD_UI`.
+4. Three unknown tags within a minute → automatic **LOCKDOWN** (RFID and dashboard unlock refused, PIN to release).
+5. **Arm (Away)** → after the exit delay, PIR + camera motion → **INTRUDER**: snapshot, lockdown, all lights on.
+6. Gas emergency (Arduino trigger `GAS_EMERGENCY`) → red screen, heating cut and blocked, ventilation at max, door can't be locked.
+7. **Security → Test: replay attack / forged frame**: injects attacks into the live pipeline and shows them rejected.
+
+In `-sim` mode the Security tab has buttons to scan demo tags, trigger PIR and a gas leak.
+
+## Security design
+
+* **Anti-spoofing**: every frame's `sig` is checked over the exact bytes before `,"sig":"`; `sig` must be the last field.
+* **Anti-replay**: `seq` must increase. A reset is accepted only as a real reboot (seq ≤ 3 after a silent gap ≥ 0.8 s) or when the port is reopened.
+* **The dashboard never assumes**: buttons only send commands; the state shown is always what the Arduino reports. Unconfirmed commands are logged after 3 s.
+* **Every relay activation is logged** with time, `trigger`, who asked for it (dashboard / RFID user) and latency.
+* **RFID authority = the Pi** (`-rfid-authority pi`): if the Arduino unlocks for a tag the hub doesn't know (or during lockdown), the hub sends `LOCK` and raises an alert. A gas evacuation is never overridden.
+* **PIN** (hashed with SHA-256, constant-time compare, 5 tries then a 1-minute block) for disarm, lockdown release and user management.
+* **HTTP**: loopback (the kiosk) is trusted; other clients need `Authorization: Bearer <data/api_token>`. POSTs need the `X-Smarthome: 1` header (CSRF guard). Strict CSP, no third-party resources. Listens on 127.0.0.1 by default.
+
+## API (for the mobile app)
+
+Start with `-addr 0.0.0.0:8080` and send the token from `data/api_token`.
+
+| Method | Path | Body |
+|---|---|---|
+| GET | `/api/state` | full live state |
+| GET | `/api/stream` | Server-Sent Events: `state` and `event` |
+| GET | `/api/alerts?since=<id>` | alerts only (poll for push notifications) |
+| GET | `/api/events?since=&limit=&kind=` | audit log |
+| POST | `/api/door/unlock` / `/api/door/lock` | `{"ms":5000}` optional |
+| POST | `/api/security/arm` / `/api/security/disarm` | disarm: `{"pin":"…"}` |
+| POST | `/api/security/lockdown` | `{"on":true}` or `{"on":false,"pin":"…"}` |
+| POST | `/api/appliances/{id}` | `{"on":true,"level":60,"target":22.5,"mode":"cool"}` |
+| GET | `/api/camera.mjpg`, `/api/camera.jpg`, `/api/snapshots/{name}` | camera |
+
+## Notes for the Arduino team
+
+* **Commands are not received over USB.** Telemetry arrives on `/dev/ttyACM0`, but `UNLOCK` / `LOCK` / `LOCKDOWN`
+  sent to it have no effect. The boot banner says the protocol is on `Serial1` (D18/D19). Please also read commands from `Serial`
+  (USB), the same port the telemetry is mirrored on. The Pi's GPIO UART is disabled and would need a 5 V→3.3 V level shifter.
+* **Signature**: the hub verifies the low byte of `sig` = XOR of all payload bytes XOR `0x3c` (measured from your frames).
+  The high byte's algorithm is unknown on the Pi side. Send us the signing function (or switch to `-sig hmac`: first
+  2 bytes of HMAC-SHA256(key, payload), hex) so the hub can check all 16 bits.
+* **Gas** reads ~1017 at rest, so the Pi has no raw threshold by default (`-gas-threshold 0`). It relies on your `GAS_EMERGENCY` trigger.
