@@ -94,6 +94,9 @@ type Server struct {
 	sim     *SimArduino
 	token   string
 	snapDir string
+	// closeKiosk closes the wall screen's browser and says how many it found
+	// (closeKioskBrowser when nil; tests replace it).
+	closeKiosk func() int
 }
 
 func (s *Server) Handler() http.Handler {
@@ -111,6 +114,13 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/security/arm", s.act(func(r *http.Request, b body) error { return s.home.Arm(who(r)) }))
 	mux.HandleFunc("POST /api/security/disarm", s.act(func(r *http.Request, b body) error { return s.home.Disarm(b.PIN, who(r)) }))
 	mux.HandleFunc("POST /api/security/lockdown", s.act(func(r *http.Request, b body) error { return s.home.SetLockdown(b.On, b.PIN, who(r)) }))
+	mux.HandleFunc("POST /api/kiosk/close", s.act(func(r *http.Request, b body) error {
+		close := s.closeKiosk
+		if close == nil {
+			close = closeKioskBrowser
+		}
+		return s.home.CloseKiosk(b.PIN, who(r), close)
+	}))
 	mux.HandleFunc("POST /api/security/ack", s.act(func(r *http.Request, b body) error { s.home.Acknowledge(who(r)); return nil }))
 	mux.HandleFunc("POST /api/security/test", func(w http.ResponseWriter, r *http.Request) {
 		var b body

@@ -3,7 +3,8 @@
 # One-time setup:   sudo apt install -y chromium
 # Autostart at login: mkdir -p ~/.config/autostart && cp smarthome-kiosk.desktop ~/.config/autostart/
 # (not ~/.config/labwc/autostart: that file replaces the system one and the
-# desktop panel would disappear). Exit the kiosk with Alt+F4.
+# desktop panel would disappear). Close the kiosk with the power button in the
+# dashboard's top bar (admin PIN) or Alt+F4.
 set -euo pipefail
 URL="${1:-http://127.0.0.1:8080}"
 

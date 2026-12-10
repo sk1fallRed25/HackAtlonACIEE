@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { useGSAP } from "@gsap/react";
 import { gsap } from "gsap";
 import {
-  ArrowUpRight, Bell, Cctv, Flame, House, Lightbulb, Moon, ScrollText, Shield, Siren, Sun, ThermometerSun, Users,
+  ArrowUpRight, Bell, Cctv, Flame, House, Lightbulb, Moon, Power, ScrollText, Shield, Siren, Sun, ThermometerSun, Users,
 } from "lucide-react";
 
 import { Dialog, GlassDock, studioPhoto, useNavigationReducedMotion, type DockItem } from "@/components/ui/glassy-dashboard";
@@ -93,7 +93,12 @@ export default function App() {
 }
 
 function SmartHome({ theme, toggleTheme }: { theme: Theme; toggleTheme: () => void }) {
-  const { toast } = useActions();
+  const { toast, run, askPIN } = useActions();
+  // Closes the dashboard on the Pi's screen; the PIN keeps passers-by off the desktop.
+  const closeApp = async () => {
+    const pin = await askPIN("PIN to close the app");
+    if (pin) run(() => api("/api/kiosk/close", { pin }), "Closing the app");
+  };
   const [unread, setUnread] = useState(0);
   const { state, events, connected } = useHub((e) => {
     toast(e.msg, true);
@@ -161,6 +166,9 @@ function SmartHome({ theme, toggleTheme }: { theme: Theme; toggleTheme: () => vo
             <button type="button" className="gd-icon-button gd-notices" aria-label={unread ? `Alerts, ${unread} new` : "Alerts"}
               onClick={() => { setUnread(0); setAlerts(true); }}>
               <Bell aria-hidden="true" />{unread > 0 && <i aria-hidden="true" />}
+            </button>
+            <button type="button" className="gd-icon-button" title="Close the app" aria-label="Close the app" onClick={closeApp}>
+              <Power aria-hidden="true" />
             </button>
           </div>
         </header>

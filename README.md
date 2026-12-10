@@ -113,7 +113,9 @@ mkdir -p ~/.config/autostart && cp smarthome-kiosk.desktop ~/.config/autostart/
   Set `SMARTHOME_ADDR=0.0.0.0:8080` when the mobile app needs access.
 * `smarthome-time.service` runs `settime.sh`: on networks that block NTP it sets the clock from the `Date`
   header of an HTTPS server, so the audit log has the right times. Check with `date`.
-* The kiosk (`kiosk.sh`) opens the dashboard full screen at login, once the hub answers. Exit with Alt+F4.
+* The kiosk (`kiosk.sh`) opens the dashboard full screen at login, once the hub answers. Close it with the power
+  button at the top right (asks for the admin PIN, so nobody at the screen reaches the desktop) or Alt+F4;
+  open it again with `./kiosk.sh`.
 * After `git pull`: `go build -o bin/smarthome . && sudo systemctl restart smarthome`. Logs: `journalctl -u smarthome -f`.
   The kiosk reloads itself when the new hub serves other dashboard files: no F5 needed.
 

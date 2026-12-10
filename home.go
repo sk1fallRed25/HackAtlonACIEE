@@ -812,6 +812,20 @@ func (h *Home) Disarm(pin, by string) error {
 	})
 }
 
+// CloseKiosk closes the dashboard on the wall screen, after the admin PIN.
+func (h *Home) CloseKiosk(pin, by string, close func() int) error {
+	return h.do(func() error {
+		if err := h.checkPINLocked(pin); err != nil {
+			return err
+		}
+		if close() == 0 {
+			return errors.New("The dashboard is not open on the Pi's screen")
+		}
+		h.events.Add(LevelInfo, "security", "Dashboard on the Pi's screen closed by "+by, nil)
+		return nil
+	})
+}
+
 func (h *Home) SetLockdown(on bool, pin, by string) error {
 	return h.do(func() error {
 		if on {
