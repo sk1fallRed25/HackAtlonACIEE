@@ -90,6 +90,7 @@ type HomeConfig struct {
 	RFIDAuthority  string // "pi": the hub's user list is the authority
 	PINHash        [32]byte
 	TempAlarmAbove float64 // °C at or above which the fire alarm goes off (the DHT11 reads up to 50); 0 = off
+	Sim            bool    // the Arduino is simulated: the dashboard shows the simulator controls
 }
 
 type LinkStats struct {
@@ -1006,7 +1007,7 @@ func (h *Home) State() State {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	now := time.Now()
-	s := State{Now: now}
+	s := State{Now: now, Sim: h.cfg.Sim}
 	s.Link = LinkView{
 		Connected: h.connected, Error: h.connErr, Online: h.online, AgeMs: ago(now, h.teleAt),
 		Seq: h.lastSeq, SigMode: h.verify.Name(), Stats: h.stats, LastRaw: string(h.lastRaw), Boot: h.lastBoot,

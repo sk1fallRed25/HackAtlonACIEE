@@ -83,7 +83,8 @@ runs camera intruder detection with on-device AI person detection, simulates the
 | `nn.go`, `onnx.go` | A small pure-Go neural network runner and ONNX model reader (no external library) |
 | `appliances.go` | Mock lights / AC / heating / ventilation, simulated against the real temperature |
 | `users.go`, `events.go` | Residents + RFID tags (`data/users.json`), audit log (`data/events.jsonl`) |
-| `server.go`, `web/` | Dashboard (800×480 touch UI, embedded in the binary) + JSON/SSE API |
+| `server.go` | JSON/SSE API, serves the dashboard |
+| `ui/` → `web/` | Dashboard source (React + TypeScript), built into `web/`, which is embedded in the binary |
 | `sim.go` | Simulated Arduino, so the hub can be developed and demoed without the hardware |
 
 ## Run
@@ -118,11 +119,35 @@ mkdir -p ~/.config/autostart && cp smarthome-kiosk.desktop ~/.config/autostart/
 
 Note: `go test -race` does not work on this Pi's kernel (39-bit address space), use `go test ./...`.
 
+## Dashboard (`ui/`)
+
+The touch dashboard is a React + TypeScript app (Vite, Tailwind CSS 4, shadcn/ui), drawn with the
+*Glassy Dashboard* component from [21st.dev](https://21st.dev) (`ui/src/components/ui/glassy-dashboard.*`):
+frosted glass over a photo, light and dark themes, a dock with the six views (Home, Security, Devices,
+Camera, Users, Log). On the 800×480 kiosk the layout tightens and the dock sits on the left; a phone
+gets the dock at the bottom. An address can open a view directly: `http://127.0.0.1:8080/#camera`.
+
+The build in `web/` is committed, so `go build` needs no Node. After changing `ui/`:
+
+```bash
+cd ui && npm ci && npm run build && cd .. && go build -o bin/smarthome .
+```
+
+`npm run dev` (in `ui/`) serves it with hot reload on http://127.0.0.1:5173 and passes `/api` to the hub
+on 127.0.0.1:8080 (`HUB=http://<pi>:8080 npm run dev` for another one). Node comes from `mise.toml`.
+
+Everything is served by the hub, nothing from the internet (fonts and the photo included), and the page
+works under the hub's strict Content-Security-Policy: no inline styles or scripts, no `data:` fonts.
+
+Credits: background photo by GoodLifeConstruction on [Unsplash](https://unsplash.com/photos/e0oJLc5FYsg)
+(Unsplash License); Manrope font (SIL OFL 1.1); Lucide icons (ISC); GSAP (GreenSock standard no-charge
+license); React, Tailwind CSS, shadcn/ui and Radix (MIT).
+
 ## Demo script
 
 1. **Users → Add user**: type a name, admin PIN, tap the tag on the reader. The tag is now that user's key.
 2. Tap the tag: the sketch reports `RFID_DETECTED`, the hub checks the user list and sends `UNLOCK` → *Access granted: Ana*, then *Door UNLOCKED — RFID_GUARDIAN · Ana* once the Arduino reports `relay:1`.
-3. **Unlock** button: the card shows *waiting for Arduino…*. It turns green only when the Arduino reports `relay:1, trigger:DASHBOARD_UI`.
+3. **Unlock** button: the door panel pulses and says *waiting for Arduino…*. It reads *UNLOCKED* only when the Arduino reports `relay:1, trigger:DASHBOARD_UI`.
 4. Three unknown tags within a minute → automatic **LOCKDOWN** (RFID and dashboard unlock refused, PIN to release).
 5. **Camera** tab: the AI draws a box around each person (red = moving) and shows the time per detection.
    **Arm (Away)** → after the exit delay, PIR motion or a person the camera AI sees moving → **INTRUDER**: snapshot,

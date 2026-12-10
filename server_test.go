@@ -28,13 +28,13 @@ func TestStreamStartsWithTheDashboardVersion(t *testing.T) {
 	srv := httptest.NewServer((&Server{home: r.h, events: r.ev, hub: NewHub()}).Handler())
 	defer srv.Close()
 
-	res, err := http.Get(srv.URL + "/app.js")
+	res, err := http.Get(srv.URL + "/")
 	if err != nil {
 		t.Fatal(err)
 	}
 	res.Body.Close()
 	if res.StatusCode != http.StatusOK || res.Header.Get("Cache-Control") != "no-cache" {
-		t.Fatalf("app.js: %s, Cache-Control %q", res.Status, res.Header.Get("Cache-Control"))
+		t.Fatalf("index.html: %s, Cache-Control %q", res.Status, res.Header.Get("Cache-Control"))
 	}
 
 	res, err = http.Get(srv.URL + "/api/stream")

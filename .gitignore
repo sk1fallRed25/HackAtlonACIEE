@@ -4,3 +4,4 @@ bin/
 mise.local.toml
 secret.h
 ai/
+ui/node_modules/
