@@ -1,5 +1,5 @@
 import { createContext, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { CircleCheck, Delete, TriangleExclamationPoint } from "lucide-react";
+import { CircleCheck, Delete, TriangleExclamationPoint, X } from "lucide-react";
 
 import { Dialog } from "@/components/ui/glassy-dashboard";
 import { snapshotURL } from "@/lib/hub";
@@ -154,7 +154,7 @@ function PinPad({ title, done }: { title: string; done: (pin: string | null) => 
               aria-label={k === "✕" ? "Cancel" : k === "⌫" ? "Delete digit" : k}
               onClick={() => press(k)}
             >
-              {k === "⌫" ? <Delete aria-hidden="true" /> : k}
+              {k === "⌫" ? <Delete aria-hidden="true" /> : k === "✕" ? <X aria-hidden="true" /> : k}
             </button>
           ))}
         </div>

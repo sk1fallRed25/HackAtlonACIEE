@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type CSSProperties } from "react";
-import { AirVent, Fan, Heater, Lightbulb, Minus, Plus, Power, Zap, type LucideIcon } from "lucide-react";
+import { AirVent, Fan, Heater, Lightbulb, Minus, Plus, Power, type LucideIcon } from "lucide-react";
 
 import { api, applianceState, type Appliance, type HubState } from "@/lib/hub";
 import { useActions } from "./actions";
@@ -11,8 +11,8 @@ const AC_MODES = ["cool", "dry", "fan"];
 export function DevicesView({ s }: { s: HubState }) {
   return (
     <>
-      <ViewHead title="Devices" description="Mock appliances, simulated against the real room temperature."
-        actions={<span className="sh-power" title="Total power"><Zap aria-hidden="true" />{Math.round(s.power_w)} W</span>} />
+      <ViewHead title="Devices" description="Simulated appliances, driven by the real room temperature"
+        actions={<span className="sh-power"><b>{Math.round(s.power_w)} W</b>in use</span>} />
       <div className="sh-devices">
         {s.appliances.map((x) => <Device key={x.id} x={x} />)}
       </div>
@@ -40,7 +40,7 @@ function Device({ x }: { x: Appliance }) {
         <p className="sh-device-state">{applianceState(x)}</p>
         <button type="button" className="sh-power-button" aria-pressed={x.on} aria-label={`${x.name}: turn ${x.on ? "off" : "on"}`}
           onClick={() => set({ on: !x.on })}>
-          <Power aria-hidden="true" />{x.on ? "ON" : "OFF"}
+          <Power aria-hidden="true" />{x.on ? "On" : "Off"}
         </button>
       </div>
       {x.kind === "light" && <Dimmer x={x} commit={(level) => set({ level })} />}
@@ -58,7 +58,7 @@ function Device({ x }: { x: Appliance }) {
           <button type="button" className="gd-icon-button" aria-label="Lower the target" onClick={() => set({ target: (x.target ?? 0) - 0.5 })}>
             <Minus aria-hidden="true" />
           </button>
-          <span className="sh-target" aria-label="Target temperature">{(x.target ?? 0).toFixed(1)}°</span>
+          <span className="sh-target" aria-label="Target temperature">{(x.target ?? 0).toFixed(1)}°C</span>
           <button type="button" className="gd-icon-button" aria-label="Raise the target" onClick={() => set({ target: (x.target ?? 0) + 0.5 })}>
             <Plus aria-hidden="true" />
           </button>

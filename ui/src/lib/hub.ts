@@ -184,10 +184,24 @@ export const fmtClock = (d: Date) => d.toLocaleTimeString([], { hour: "2-digit",
 
 export const levelTone = (l: Level): Tone => (l === "alert" ? "coral" : l === "warn" ? "ochre" : "ink");
 
-export function greeting(d = new Date()) {
-  const h = d.getHours();
-  return h < 5 ? "Good night" : h < 12 ? "Good morning" : h < 18 ? "Good afternoon" : "Good evening";
-}
+const cap = (s: string) => s.charAt(0).toUpperCase() + s.slice(1);
+
+/** The Arduino's door triggers, in words. */
+const TRIGGERS: Record<string, string> = {
+  INIT: "start-up",
+  AUTO_TIMEOUT: "auto-lock timer",
+  DASHBOARD_UI: "dashboard",
+  RFID_DETECTED: "RFID tag",
+  RFID_GUARDIAN: "RFID access",
+  RFID_BLOCKED: "RFID blocked",
+  RFID_READ_FAILED: "RFID read failed",
+  GAS_EMERGENCY: "gas emergency",
+  LOCKDOWN: "lockdown",
+  LOCKDOWN_CLEAR: "lockdown cleared",
+  LOCKDOWN_REJECT: "unlock refused in lockdown",
+  CMD_REJECTED: "command rejected",
+};
+const triggerText = (t: string) => TRIGGERS[t] ?? t.toLowerCase().replace(/_/g, " ").replace(/\brfid\b/g, "RFID");
 
 /** What the AI person detection says right now: persons only from a fresh result. */
 export function aiView(s: HubState) {
@@ -200,49 +214,59 @@ export function doorView(s: HubState, now = Date.now()) {
   const d = s.door;
   const lockdown = d.lockdown === 1 || d.want_lockdown;
   if (!d.known) {
-    return { state: "UNKNOWN", sub: "no telemetry from the Arduino", tone: "ink" as Tone, lockdown, open: false, pending: false };
+    return { state: "Unknown", sub: "No telemetry from the Arduino", tone: "ink" as Tone, lockdown, open: false, pending: false };
   }
   const open = d.relay === 1;
-  let sub = `relay ${d.relay} · last trigger ${d.trigger}`;
-  if (d.pending) sub = `${d.pending.cmd} sent (${d.pending.source}${d.pending.user ? " · " + d.pending.user : ""}) — waiting for Arduino…`;
+  let sub = `Last trigger: ${triggerText(d.trigger)} · relay ${d.relay}`;
+  if (d.pending) sub = `${cap(d.pending.cmd.toLowerCase())} sent (${triggerText(d.pending.source)}${d.pending.user ? " · " + d.pending.user : ""}) — waiting for the Arduino…`;
   else if (d.last_scan && now - Date.parse(d.last_scan.at) < 8000) {
     sub = d.last_scan.granted ? `RFID: ${d.last_scan.name} — access granted` : `RFID ${d.last_scan.tag} — access denied`;
   }
   if (lockdown && d.lockdown !== 1) sub += " · lockdown not yet confirmed";
   const tone: Tone = lockdown && !open ? "coral" : open || d.pending ? "ochre" : "teal";
-  return { state: (open ? "UNLOCKED" : "LOCKED") + (lockdown ? " · LOCKDOWN" : ""), sub, tone, lockdown, open, pending: !!d.pending };
+  return { state: (open ? "Unlocked" : "Locked") + (lockdown ? " · lockdown" : ""), sub, tone, lockdown, open, pending: !!d.pending };
 }
 
 export function modeView(s: HubState) {
   const sec = s.security;
   const away = sec.mode === "AWAY";
-  const watch = s.ai?.ready ? "PIR + camera AI watching" : "PIR + camera watching";
+  const watch = s.ai?.ready ? "PIR and camera AI watching" : "PIR and camera watching";
   const tone: Tone = sec.intruder ? "coral" : away ? (sec.armed ? "teal" : "ochre") : "ink";
   return {
     away,
-    state: away ? (sec.armed ? "ARMED" : "ARMING") : "HOME",
-    sub: away ? (sec.armed ? watch : `leave now · ${sec.arm_in_s}s`) : "intruder detection off",
+    state: away ? (sec.armed ? "Armed" : "Arming") : "At home",
+    sub: away ? (sec.armed ? watch : `Leave now · ${sec.arm_in_s}s`) : "Intruder detection off",
     tone,
   };
 }
 
-/** The three status chips of the top bar: Arduino link, signatures, mode. */
-export function statusChips(s: HubState | null, connected: boolean): { key: string; text: string; tone: Tone }[] {
-  if (!s || !connected) return [{ key: "link", text: connected ? "connecting…" : "hub offline", tone: connected ? "ink" : "coral" }];
+/**
+ * The beat of the link's dot. The sketch sends a frame every 250 ms; the dot
+ * blinks once for every four of them, so it beats once a second while signed
+ * frames keep coming and stops the moment they do.
+ */
+export const beat = (frames: number) => Math.floor(frames / 4);
+
+/** The three statuses of the top bar: Arduino link, signatures, mode. */
+export function statusChips(s: HubState | null, connected: boolean): { key: string; text: string; tone: Tone; tick?: number }[] {
+  if (!s || !connected) return [{ key: "link", text: connected ? "Connecting…" : "Hub offline", tone: connected ? "ink" : "coral" }];
   const l = s.link;
-  const link = l.online
-    ? { text: `Arduino online · seq ${l.seq}`, tone: "teal" as Tone }
-    : l.connected ? { text: "Arduino: no valid data", tone: "ochre" as Tone } : { text: "Arduino disconnected", tone: "coral" as Tone };
-  if (s.sim) link.text += " (sim)";
+  const link: { text: string; tone: Tone; tick?: number } = l.online
+    ? { text: `Arduino online · frame ${l.seq}`, tone: "teal", tick: beat(l.seq) }
+    : l.connected ? { text: "Arduino: no valid data", tone: "ochre" } : { text: "Arduino disconnected", tone: "coral" };
   const rejected = l.stats.bad_sig + l.stats.replays;
   const sec = s.security;
   return [
     { key: "link", ...link },
-    { key: "sig", text: `sig ${l.sig_mode} · ${rejected} rejected`, tone: l.sig_mode === "none" || rejected ? "ochre" : "teal" },
+    {
+      key: "sig",
+      text: l.sig_mode === "none" ? "Frames not signed" : `${l.sig_mode.toUpperCase()} signed · ${rejected} rejected`,
+      tone: l.sig_mode === "none" || rejected ? "ochre" : "teal",
+    },
     {
       key: "mode",
-      text: sec.mode === "AWAY" ? (sec.armed ? "ARMED" : `ARMING ${sec.arm_in_s}s`) : "HOME",
-      tone: sec.mode === "AWAY" ? "coral" : "teal",
+      text: sec.mode === "AWAY" ? (sec.armed ? "Armed" : `Arming · ${sec.arm_in_s}s`) : "At home",
+      tone: sec.mode === "AWAY" ? (sec.armed ? "teal" : "ochre") : "ink",
     },
   ];
 }
@@ -253,20 +277,20 @@ export function homeSummary(s: HubState) {
   const m = modeView(s);
   const parts = [
     !s.door.known ? "Door state unknown" : d.lockdown ? "Lockdown on" : d.open ? "Door unlocked" : "Door locked",
-    m.away ? (s.security.armed ? "Armed" : `Arming · ${s.security.arm_in_s}s`) : "Home mode",
+    m.away ? (s.security.armed ? "Armed" : `Arming · ${s.security.arm_in_s}s`) : "At home",
   ];
   if (s.sensors?.t != null) parts.push(`${s.sensors.t.toFixed(1)}°C inside`);
   return parts.join(" · ");
 }
 
 export function applianceState(x: Appliance) {
-  if (x.inhibit) return "BLOCKED: " + x.inhibit;
-  if (!x.on) return "off";
+  if (x.inhibit) return "Blocked: " + x.inhibit;
+  if (!x.on) return "Off";
   switch (x.kind) {
-    case "ac": return x.active ? `${x.mode === "cool" ? "cooling" : x.mode} · ${Math.round(x.watts)} W` : "at setpoint · idle";
-    case "heater": return x.active ? `heating · ${Math.round(x.watts)} W` : "at setpoint · idle";
+    case "ac": return x.active ? `${x.mode === "cool" ? "Cooling" : cap(x.mode ?? "on")} · ${Math.round(x.watts)} W` : "At setpoint · idle";
+    case "heater": return x.active ? `Heating · ${Math.round(x.watts)} W` : "At setpoint · idle";
     case "light": return `${x.level}% · ${x.watts.toFixed(1)} W`;
-    case "fan": return `speed ${x.level} · ${Math.round(x.watts)} W`;
+    case "fan": return `Speed ${x.level} · ${Math.round(x.watts)} W`;
   }
-  return "on";
+  return "On";
 }

@@ -125,7 +125,12 @@ The touch dashboard is a React + TypeScript app (Vite, Tailwind CSS 4, shadcn/ui
 *Glassy Dashboard* component from [21st.dev](https://21st.dev) (`ui/src/components/ui/glassy-dashboard.*`):
 frosted glass over a photo, light and dark themes, a dock with the six views (Home, Security, Devices,
 Camera, Users, Log). On the 800×480 kiosk the layout tightens and the dock sits on the left; a phone
-gets the dock at the bottom. An address can open a view directly: `http://127.0.0.1:8080/#camera`.
+gets the dock at the bottom. The Pi's GPU cannot redo a live blur on every frame, so on the kiosk the
+frost is painted into the photo once (`ui/public/background-kiosk-*.jpg`) and views open without animation. An address can open a view directly: `http://127.0.0.1:8080/#camera`.
+
+The touchscreen reaches Chromium as a mouse (labwc maps touch with `mouseEmulation="yes"`), so a finger
+drag would select text instead of scrolling. The dashboard turns text selection off, scrolls on a drag
+itself (`ui/src/lib/drag-scroll.ts`, with a short glide after a flick) and hides the scrollbars.
 
 The build in `web/` is committed, so `go build` needs no Node. After changing `ui/`:
 
@@ -146,17 +151,17 @@ license); React, Tailwind CSS, shadcn/ui and Radix (MIT).
 ## Demo script
 
 1. **Users → Add user**: type a name, admin PIN, tap the tag on the reader. The tag is now that user's key.
-2. Tap the tag: the sketch reports `RFID_DETECTED`, the hub checks the user list and sends `UNLOCK` → *Access granted: Ana*, then *Door UNLOCKED — RFID_GUARDIAN · Ana* once the Arduino reports `relay:1`.
-3. **Unlock** button: the door panel pulses and says *waiting for Arduino…*. It reads *UNLOCKED* only when the Arduino reports `relay:1, trigger:DASHBOARD_UI`.
-4. Three unknown tags within a minute → automatic **LOCKDOWN** (RFID and dashboard unlock refused, PIN to release).
+2. Tap the tag: the sketch reports `RFID_DETECTED`, the hub checks the user list and sends `UNLOCK` → *Access granted: Ana*, then *Door unlocked (relay 1) — RFID_GUARDIAN · Ana* once the Arduino reports `relay:1`.
+3. **Unlock** button: the door panel pulses and says *waiting for the Arduino…*. It reads *Unlocked* only when the Arduino reports `relay:1, trigger:DASHBOARD_UI`.
+4. Three unknown tags within a minute → automatic **lockdown** (RFID and dashboard unlock refused, PIN to release).
 5. **Camera** tab: the AI draws a box around each person (red = moving) and shows the time per detection.
-   **Arm (Away)** → after the exit delay, PIR motion or a person the camera AI sees moving → **INTRUDER**: snapshot,
+   **Arm away** → after the exit delay, PIR motion or a person the camera AI sees moving → **Intruder detected**: snapshot,
    lockdown, all lights on. Camera motion without a person (a curtain, the sun) is only logged.
 6. Gas emergency (sketch trigger `GAS_EMERGENCY` or 3 readings below 100) → red screen, heating cut and blocked, ventilation at max.
    The door is **not** opened and the lockdown stays: a gas sensor anyone can reach from outside must not unlock the house.
-   Fire alarm: 3 readings at or above 40 °C (`-temp-alarm-above`, the DHT11 reads up to 50 °C) → *HIGH TEMPERATURE* screen,
+   Fire alarm: 3 readings at or above 40 °C (`-temp-alarm-above`, the DHT11 reads up to 50 °C) → *High temperature* screen,
    heating cut and blocked. Both alarms work armed or not.
-7. **Security → Test: replay attack / forged frame**: injects attacks into the live pipeline and shows them rejected.
+7. **Security → Try a replay attack / Try a forged frame**: injects attacks into the live pipeline and shows them rejected.
 
 In `-sim` mode the Security tab has buttons to scan demo tags, trigger PIR and a gas leak.
 

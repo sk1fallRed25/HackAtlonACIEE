@@ -19,7 +19,7 @@ export function LogView({ events }: { events: HubEvent[] }) {
     .slice(0, 150);
   return (
     <>
-      <ViewHead title="Activity log" description="Everything the hub saw, newest first."
+      <ViewHead title="Activity log" description="Everything the hub saw, newest first"
         actions={
           <div className="gd-period" role="group" aria-label="Filter the log">
             {FILTERS.map((f) => (
@@ -29,7 +29,7 @@ export function LogView({ events }: { events: HubEvent[] }) {
         } />
       <Panel title={filter === "alert" ? "Alerts" : FILTERS.find((f) => f.id === filter)!.label + " events"}
         subtitle={`${shown.length} shown`} className="sh-log">
-        <EventTable events={shown} empty="No events match this filter." />
+        <EventTable events={shown} empty="No events match this filter" />
       </Panel>
     </>
   );

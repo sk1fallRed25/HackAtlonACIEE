@@ -18,10 +18,13 @@ export function ViewHead({ title, description, actions }: { title: string; descr
   );
 }
 
-/** A sensor value. A tone fills the tile: teal for the main one, coral for an alarm, ochre for activity. */
-export function Tile({ title, icon, value, detail, tone, pulse }: {
+/**
+ * A sensor value: a label, the figure and where it comes from. The tile stays
+ * neutral while all is well; activity (ochre) colours the figure, an alarm
+ * (coral) fills the tile.
+ */
+export function Tile({ title, value, detail, tone, pulse }: {
   title: string;
-  icon: ReactNode;
   value: ReactNode;
   detail: ReactNode;
   tone?: Tone;
@@ -29,20 +32,26 @@ export function Tile({ title, icon, value, detail, tone, pulse }: {
 }) {
   return (
     <article className="gd-metric sh-tile" data-tone={tone} data-pulse={pulse || undefined} data-gd-enter>
-      <div className="gd-metric-head"><span>{title}</span><span className="gd-metric-icon" aria-hidden="true">{icon}</span></div>
+      <span className="gd-metric-head">{title}</span>
       <strong className="gd-metric-value">{value}</strong>
-      <div className="gd-metric-caption"><span>{detail}</span></div>
+      <span className="gd-metric-caption">{detail}</span>
     </article>
   );
 }
 
-/** The big state line of a panel (LOCKED, ARMED…), in the panel's tone. */
+/** The big state line of a panel (Locked, Armed…), in the panel's tone. */
 export function Big({ children, tone }: { children: ReactNode; tone?: Tone }) {
   return <div className="sh-big" data-tone={tone}>{children}</div>;
 }
 
-export function Status({ tone, children }: { tone: Tone; children: ReactNode }) {
-  return <span className="gd-status" data-state={tone}><i aria-hidden="true" />{children}</span>;
+/** A coloured dot and quiet words. With a tick, the dot blinks each time the tick changes. */
+export function Status({ tone, tick, children }: { tone: Tone; tick?: number; children: ReactNode }) {
+  return (
+    <span className="gd-status" data-state={tone}>
+      <i aria-hidden="true" key={tick} data-tick={tick === undefined ? undefined : ""} />
+      {children}
+    </span>
+  );
 }
 
 export function EventTable({ events, empty }: { events: HubEvent[]; empty: string }) {

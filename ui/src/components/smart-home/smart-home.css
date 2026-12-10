@@ -1,153 +1,184 @@
 /* The smart home dashboard on top of the Glassy Dashboard styles: the same
    colours (--gd-*), glass and type, plus what a house needs that an analytics
    workspace does not: alarm states, the touch PIN pad and keyboard, the camera
-   view, and a compact layout for the 800x480 kiosk screen. */
+   view, and a compact layout for the 800x480 kiosk screen.
+   Colour means something here: teal is safe, ochre is activity, coral is an
+   alarm. Everything else stays in the warm neutrals of the glass. */
+
+/* ------------------------------------------------------------- touch */
+/* The kiosk is driven by a finger: no text gets selected and nothing gets
+   dragged out of the page. Scrollbars stay hidden; the boxes still scroll
+   (by dragging, see lib/drag-scroll.ts). */
+.gd-app {
+  -webkit-user-select: none;
+  user-select: none;
+  -webkit-tap-highlight-color: transparent;
+}
+.gd-app :is(a, img) { -webkit-user-drag: none; }
+.gd-app, .gd-app * { scrollbar-width: none; }
+.gd-app svg.lucide { stroke-width: 1.5; }
 
 /* ------------------------------------------------------------- frame */
 .gd-status[data-state="ochre"] { --gd-status-color: var(--gd-ochre); }
-.gd-logo svg { stroke-width: 2.1; }
 .gd-top-actions { align-items: center; }
-.sh-chips { display: flex; align-items: center; justify-content: center; gap: 6px; min-inline-size: 0; overflow: hidden; }
-.sh-chips .gd-status { flex: none; }
-.sh-clock { padding-inline: 4px 6px; font-size: 15px; font-weight: 820; letter-spacing: -.02em; }
+.sh-chips { display: flex; align-items: center; justify-content: center; gap: 16px; min-inline-size: 0; overflow: hidden; }
+.sh-chips .gd-status { flex: none; font-size: 12px; }
+.sh-clock { padding-inline: 8px; font-size: 16px; font-weight: 600; }
 @media (min-width: 761px) {
   .sh-top { grid-template-columns: auto minmax(0, 1fr) auto; }
 }
 @media (max-width: 760px) {
-  .sh-chips { grid-area: 2 / 1 / 3 / -1; justify-content: flex-start; overflow-x: auto; scrollbar-width: none; }
+  .sh-chips { grid-area: 2 / 1 / 3 / -1; justify-content: flex-start; overflow-x: auto; }
 }
+
+/* The live dot: it blinks once for every signed frame from the Arduino. */
+.gd-status i[data-tick], .sh-tick { animation: sh-tick .6s var(--gd-ease); }
+.sh-tick {
+  display: inline-block; inline-size: 6px; block-size: 6px; margin-inline-end: 6px;
+  border-radius: 50%; background: var(--gd-teal); vertical-align: middle;
+}
+@keyframes sh-tick { from { opacity: .25; } }
 
 /* Tooltips need a mouse: after a tap they would stay over the content. */
 @media (hover: none) {
   .gd-app .gd-dock-tip { display: none !important; }
 }
 .gd-dock-alert {
-  position: absolute; inset: 6px 6px auto auto; inline-size: 8px; block-size: 8px; border-radius: 50%;
+  position: absolute; inset: 8px 8px auto auto; inline-size: 8px; block-size: 8px; border-radius: 50%;
   background: var(--gd-coral); box-shadow: 0 0 0 2px var(--gd-surface);
 }
 
+/* ------------------------------------------------------------- buttons */
+.gd-app :is(.gd-icon-button, .gd-period button) { transition: background-color .15s var(--gd-ease), scale .1s var(--gd-ease); }
 .gd-app :is(.gd-primary, .gd-secondary, .gd-icon-button, .sh-power-button, .gd-period button):disabled {
-  opacity: .42; cursor: not-allowed; filter: none;
+  opacity: .4; cursor: not-allowed;
 }
 .gd-app :is(.gd-primary, .gd-secondary, .gd-icon-button, .sh-power-button, .gd-period button, .sh-keypad button, .sh-keyboard button):active:not(:disabled) {
-  translate: 0 1px;
+  scale: .98;
 }
 .gd-app .gd-primary.sh-danger { background: var(--gd-coral); color: var(--gd-primary-ink); }
-.gd-app .gd-secondary.sh-danger-outline { color: var(--gd-coral); border-color: color-mix(in srgb, var(--gd-coral) 38%, transparent); }
+.gd-app .gd-secondary.sh-danger-outline { color: var(--gd-coral); border-color: color-mix(in srgb, var(--gd-coral) 40%, transparent); }
 
 /* ------------------------------------------------------------- panels */
-.sh-panel-icon { inline-size: 32px; block-size: 32px; }
-.sh-panel-icon svg { width: 16px; height: 16px; }
-.gd-panel[data-tone] .sh-panel-icon { color: var(--gd-series); background: color-mix(in srgb, var(--gd-series) 13%, var(--gd-inner)); }
 .gd-panel[data-tone="coral"] {
   border-color: color-mix(in srgb, var(--gd-coral) 60%, transparent);
   box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--gd-coral) 45%, transparent), 0 6px 18px rgb(var(--gd-dark-shadow) / 9%);
 }
-.gd-panel.sh-pending { animation: sh-pending 1.1s ease-in-out infinite; }
-@keyframes sh-pending { 50% { box-shadow: inset 0 0 0 2px var(--gd-ochre), 0 0 18px color-mix(in srgb, var(--gd-ochre) 45%, transparent); } }
+/* A live wait (the door command on its way to the Arduino) pulses its border.
+   The pulse is the opacity of a layer: the compositor runs it without
+   repainting the panel. */
+.gd-panel.sh-pending, .gd-metric[data-pulse] { position: relative; }
+.gd-panel.sh-pending::after, .gd-metric[data-pulse]::after {
+  content: ""; position: absolute; inset: -1px; border-radius: inherit; pointer-events: none; opacity: 0;
+  box-shadow: inset 0 0 0 2px var(--gd-ochre);
+  animation: sh-pulse 1.1s ease-in-out infinite;
+}
+@keyframes sh-pulse { 50% { opacity: 1; } }
 
-.sh-big { color: var(--gd-ink); font-size: clamp(26px, 2.7vw, 40px); font-weight: 820; letter-spacing: -.055em; line-height: 1.04; }
+.sh-big { color: var(--gd-ink); font-size: clamp(28px, 2.8vw, 36px); font-weight: 600; letter-spacing: -.01em; line-height: 1.1; }
 .sh-big[data-tone] { color: var(--gd-series); }
-.sh-sub { margin-block-start: 6px; color: var(--gd-muted); font-size: 11.5px; line-height: 1.4; }
-.sh-actions { display: flex; align-items: center; gap: 7px; margin-block-start: 13px; }
-.sh-actions > :is(.gd-primary, .gd-secondary) { flex: 1 1 0; }
+.sh-sub { margin-block-start: 4px; color: var(--gd-muted); font-size: 12px; line-height: 1.4; }
+.sh-actions { display: flex; align-items: center; gap: 8px; margin-block-start: 12px; }
+/* Buttons share the row evenly, each on one line; a key icon marks those that ask for the PIN. */
+.sh-actions > :is(.gd-primary, .gd-secondary) { flex: 1 1 0; white-space: nowrap; }
 .sh-actions.sh-wrap { flex-wrap: wrap; }
 .sh-actions.sh-wrap > :is(.gd-primary, .gd-secondary) { flex: 0 0 auto; }
 .sh-actions.sh-wrap + .sh-actions { margin-block-start: 8px; }
-.sh-test { margin: 0; color: var(--gd-ink); font-weight: 780; }
+.sh-actions > .sh-sub { margin: 0; }
+.sh-test { color: var(--gd-ink); }
 
-/* Sensor tiles: teal is the main value; coral an alarm; ochre activity. */
-.gd-metric[data-tone="coral"], .gd-metric[data-tone="ochre"] {
-  --gd-muted: #fff0e8;
+/* Sensor tiles stay neutral while all is well. Activity colours the value
+   (ochre); an alarm fills the tile (coral) and blinks its border. */
+.sh-tile .gd-metric-head { color: var(--gd-muted); }
+.gd-metric[data-tone="ochre"] .gd-metric-value { color: var(--gd-ochre); }
+.gd-metric[data-tone="coral"] {
+  --gd-muted: #ffe9e1;
   color: #fff;
   border-color: rgb(255 226 214 / 55%);
+  background: linear-gradient(160deg, #ad4329, #923420);
+  box-shadow: inset 0 1px 1px rgb(255 222 210 / 40%), 0 6px 18px rgb(var(--gd-dark-shadow) / 12%);
 }
-.gd-metric[data-tone="coral"] {
-  background: radial-gradient(ellipse at 5% -20%, #d4674c, transparent 68%), linear-gradient(145deg, #b0442c, #6c2213);
-  box-shadow: inset 0 1px 2px rgb(255 222 210 / 45%), 0 6px 14px rgb(108 34 19 / 22%);
-}
-.gd-metric[data-tone="ochre"] {
-  background: radial-gradient(ellipse at 5% -20%, #c99638, transparent 68%), linear-gradient(145deg, #a2700c, #654300);
-  box-shadow: inset 0 1px 2px rgb(255 238 200 / 45%), 0 6px 14px rgb(101 67 0 / 20%);
-}
-.gd-metric:is([data-tone="coral"], [data-tone="ochre"]) .gd-metric-icon { background: rgb(255 246 240 / 17%); }
-.gd-metric[data-pulse] { animation: sh-alarm-tile 1s steps(1, end) infinite; }
-@keyframes sh-alarm-tile { 50% { box-shadow: 0 0 0 3px #ff8a6c, 0 0 22px rgb(255 90 60 / 55%); } }
+.gd-metric[data-pulse]::after { box-shadow: inset 0 0 0 3px #ffc2b1; animation: sh-blink 1s steps(1, end) infinite; }
+@keyframes sh-blink { 50% { opacity: 1; } }
 
 /* ------------------------------------------------------------- home */
 .sh-home { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
 .sh-home > :is(.sh-door, .sh-mode) { grid-column: span 2; }
 .sh-home > .sh-recent { grid-column: 1 / -1; }
-.sh-events td.sh-msg { inline-size: 100%; white-space: normal; line-height: 1.35; }
-.sh-events tr[data-level="alert"] td:first-child { color: var(--gd-coral); }
+.sh-events td.sh-msg { inline-size: 100%; white-space: normal; line-height: 1.4; }
 .sh-snap-button {
-  display: inline-grid; place-items: center; inline-size: 26px; block-size: 26px; margin-inline-start: 6px; padding: 0;
-  vertical-align: middle; border-radius: 8px; border: 1px solid var(--gd-line); background: var(--gd-raised);
+  display: inline-grid; place-items: center; inline-size: 28px; block-size: 28px; margin-inline-start: 8px; padding: 0;
+  vertical-align: middle; border-radius: 6px; border: 1px solid var(--gd-line); background: var(--gd-raised);
 }
-.sh-snap-button svg { width: 13px; height: 13px; }
+.sh-snap-button svg { width: 16px; height: 16px; }
 
 /* ------------------------------------------------------------- security */
 .sh-two { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
 .sh-span { grid-column: 1 / -1; }
-.sh-stats { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 7px; }
-.sh-stat { display: grid; gap: 2px; padding: 8px 10px; border-radius: 12px; background: var(--gd-inner); box-shadow: inset 0 1px 0 var(--gd-gloss); }
-.sh-stat b { font-size: 19px; font-weight: 820; letter-spacing: -.04em; }
-.sh-stat span { color: var(--gd-muted); font-size: 10px; }
+.sh-stats { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 8px; }
+.sh-stat {
+  display: grid; gap: 4px; padding: 8px 12px; border-radius: var(--gd-radius-control);
+  background: var(--gd-inner); box-shadow: inset 0 1px 0 var(--gd-gloss);
+}
+.sh-stat b { font-size: 20px; font-weight: 600; line-height: 1.1; }
+.sh-stat span { color: var(--gd-muted); font-size: 11px; }
 .sh-stat[data-bad] b { color: var(--gd-coral); }
 .sh-raw {
-  display: block; margin-block-start: 10px; padding: 8px 10px; max-block-size: 4.6em; overflow: hidden; overflow-wrap: anywhere;
-  border-radius: 10px; background: var(--gd-inner); color: var(--gd-muted);
-  font: 500 10.5px/1.45 ui-monospace, "DejaVu Sans Mono", monospace;
+  display: block; margin-block-start: 12px; padding: 8px 12px; max-block-size: 4.6em; overflow: hidden; overflow-wrap: anywhere;
+  border-radius: var(--gd-radius-control); background: var(--gd-inner); color: var(--gd-muted);
+  font: 500 11px/1.45 ui-monospace, "DejaVu Sans Mono", monospace;
 }
 
 /* ------------------------------------------------------------- devices */
-.sh-power { display: inline-flex; align-items: center; gap: 6px; min-block-size: 40px; padding: 0 14px; border-radius: 999px;
-  border: 1px solid var(--gd-rim); background: var(--gd-inner); box-shadow: inset 0 1px 0 var(--gd-gloss); font-size: 15px; font-weight: 820; }
-.sh-power svg { width: 15px; height: 15px; color: var(--gd-ochre); }
+.sh-power { display: inline-flex; align-items: baseline; gap: 6px; color: var(--gd-muted); font-size: 12px; }
+.sh-power b { color: var(--gd-ink); font-size: 20px; font-weight: 600; }
 .sh-devices { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
-.sh-device { display: flex; flex-direction: column; gap: 10px; }
-.sh-device-head { display: flex; align-items: center; gap: 9px; }
+.sh-device { display: flex; flex-direction: column; gap: 12px; }
+.sh-device-head { display: flex; align-items: center; gap: 12px; }
 .sh-device-head > div { flex: 1; min-inline-size: 0; }
-.sh-device-head h2 { overflow: hidden; font-size: 13.5px; font-weight: 810; letter-spacing: -.02em; white-space: nowrap; text-overflow: ellipsis; }
-.sh-device-head p { margin-block-start: 2px; color: var(--gd-muted); font-size: 10.5px; }
+.sh-device-head h2 { overflow: hidden; font-size: 14px; font-weight: 600; white-space: nowrap; text-overflow: ellipsis; }
+.sh-device-head p { margin-block-start: 2px; color: var(--gd-muted); font-size: 12px; }
 .sh-device-icon {
-  position: relative; display: grid; place-items: center; flex: none; inline-size: 38px; block-size: 38px;
-  border-radius: 12px; background: var(--gd-inner); box-shadow: inset 0 1px 0 var(--gd-gloss); color: var(--gd-muted);
+  position: relative; display: grid; place-items: center; flex: none; inline-size: 40px; block-size: 40px;
+  border-radius: var(--gd-radius-control); background: var(--gd-inner); box-shadow: inset 0 1px 0 var(--gd-gloss); color: var(--gd-muted);
 }
-.sh-device-icon svg { position: relative; z-index: 1; width: 19px; height: 19px; }
+.sh-device-icon svg { position: relative; z-index: 1; width: 18px; height: 18px; }
+/* A lamp that is on glows behind its bulb, as bright as its dimmer. */
 .sh-device-icon::after {
-  content: ""; position: absolute; inset: -9px; border-radius: 50%; opacity: 0; transition: opacity .3s;
+  content: ""; position: absolute; inset: -8px; border-radius: 50%; opacity: 0; transition: opacity .3s var(--gd-ease);
   background: radial-gradient(circle, color-mix(in srgb, var(--gd-ochre) 75%, transparent), transparent 70%);
 }
 .sh-device[data-on="true"] .sh-device-icon { color: var(--gd-ink); }
 .sh-device[data-kind="light"][data-on="true"] .sh-device-icon { color: var(--gd-ochre); background: color-mix(in srgb, var(--gd-ochre) 16%, var(--gd-inner)); }
 .sh-device[data-kind="light"][data-on="true"] .sh-device-icon::after { opacity: var(--glow); }
+/* The fan turns at its speed; cooling and heating show in their colour. */
 .sh-device[data-kind="fan"][data-on="true"] .sh-device-icon { color: var(--gd-teal); }
 .sh-device[data-kind="fan"][data-on="true"] .sh-device-icon svg { animation: sh-spin calc(1.2s / var(--speed)) linear infinite; }
-.sh-device[data-kind="ac"][data-active="true"] .sh-device-icon { color: var(--gd-teal); animation: sh-breathe 2.4s ease-in-out infinite; }
-.sh-device[data-kind="heater"][data-active="true"] .sh-device-icon { color: var(--gd-coral); animation: sh-breathe 2.4s ease-in-out infinite; }
+.sh-device[data-kind="ac"][data-active="true"] .sh-device-icon { color: var(--gd-teal); }
+.sh-device[data-kind="heater"][data-active="true"] .sh-device-icon { color: var(--gd-coral); }
 @keyframes sh-spin { to { rotate: 360deg; } }
-@keyframes sh-breathe { 50% { scale: 1.08; opacity: .78; } }
 .sh-device[data-inhibit] {
   border-color: var(--gd-coral);
   box-shadow: inset 0 0 0 1px var(--gd-coral), 0 6px 18px rgb(var(--gd-dark-shadow) / 9%);
 }
 .sh-device-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-.sh-device-state { flex: 1; min-inline-size: 0; color: var(--gd-muted); font-size: 11.5px; font-weight: 700; }
+.sh-device-state { flex: 1; min-inline-size: 0; color: var(--gd-muted); font-size: 12px; }
 .sh-device[data-on="true"] .sh-device-state { color: var(--gd-ink); }
-.sh-device[data-inhibit] .sh-device-state { color: var(--gd-coral); font-weight: 800; }
+.sh-device[data-inhibit] .sh-device-state { color: var(--gd-coral); font-weight: 600; }
 .sh-power-button {
-  display: inline-flex; align-items: center; gap: 5px; flex: none; min-block-size: 38px; padding: 0 12px;
-  border-radius: 999px; border: 1px solid var(--gd-line); background: var(--gd-inner); font-size: 11px; font-weight: 830;
+  display: inline-flex; align-items: center; gap: 6px; flex: none; min-block-size: 40px; padding: 0 12px;
+  border-radius: var(--gd-radius-control); border: 1px solid var(--gd-line); background: var(--gd-inner);
+  font-size: 12px; font-weight: 600;
+  transition: background-color .15s var(--gd-ease), scale .1s var(--gd-ease);
 }
-.sh-power-button svg { width: 14px; height: 14px; }
+.sh-power-button svg { width: 16px; height: 16px; }
 .sh-power-button[aria-pressed="true"] { border-color: transparent; background: var(--gd-primary); color: var(--gd-primary-ink); }
 .sh-speeds { display: flex; }
-.sh-speeds button { flex: 1; min-inline-size: 0; padding-inline: 6px; }
+.sh-speeds button { flex: 1; min-inline-size: 0; padding-inline: 8px; }
 .sh-setpoint { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-.sh-setpoint .gd-icon-button { min-inline-size: 42px; min-block-size: 42px; }
-.sh-target { font-size: 24px; font-weight: 820; letter-spacing: -.045em; }
-.sh-dimmer { display: flex; align-items: center; gap: 10px; }
+.sh-setpoint .gd-icon-button { min-inline-size: 40px; min-block-size: 40px; border-radius: var(--gd-radius-control); }
+.sh-target { font-size: 24px; font-weight: 600; letter-spacing: -.01em; }
+.sh-dimmer { display: flex; align-items: center; gap: 12px; }
 .sh-dimmer input { flex: 1; min-inline-size: 0; block-size: 36px; margin: 0; background: transparent; appearance: none; cursor: pointer; }
 .sh-dimmer input::-webkit-slider-runnable-track {
   block-size: 8px; border-radius: 999px;
@@ -156,137 +187,155 @@
 .sh-dimmer input::-moz-range-track { block-size: 8px; border-radius: 999px; background: var(--gd-track); }
 .sh-dimmer input::-moz-range-progress { block-size: 8px; border-radius: 999px; background: var(--gd-ochre); }
 .sh-dimmer input::-webkit-slider-thumb {
-  inline-size: 26px; block-size: 26px; margin-block-start: -9px; border-radius: 50%; appearance: none;
+  inline-size: 24px; block-size: 24px; margin-block-start: -8px; border-radius: 50%; appearance: none;
   border: 1px solid var(--gd-rim); background: var(--gd-pick); box-shadow: 0 2px 6px rgb(var(--gd-dark-shadow) / 32%);
 }
 .sh-dimmer input::-moz-range-thumb {
-  inline-size: 26px; block-size: 26px; border-radius: 50%;
+  inline-size: 24px; block-size: 24px; border-radius: 50%;
   border: 1px solid var(--gd-rim); background: var(--gd-pick); box-shadow: 0 2px 6px rgb(var(--gd-dark-shadow) / 32%);
 }
-.sh-dimmer-value { min-inline-size: 36px; text-align: end; font-size: 11px; font-weight: 800; }
+.sh-dimmer-value { min-inline-size: 40px; text-align: end; font-size: 12px; }
 
 /* ------------------------------------------------------------- camera */
 .sh-camera { display: grid; grid-template-columns: minmax(0, 1.55fr) minmax(0, 1fr); align-items: start; gap: 12px; }
 .sh-camera-side { display: grid; gap: 12px; }
 .sh-live {
-  position: relative; overflow: hidden; aspect-ratio: 4 / 3; border-radius: 20px;
+  position: relative; overflow: hidden; aspect-ratio: 4 / 3; border-radius: var(--gd-radius-card);
   border: 1px solid var(--gd-rim); background: #110d0b;
   box-shadow: inset 0 1px 1px var(--gd-edge-light), 0 6px 18px rgb(var(--gd-dark-shadow) / 14%);
 }
 .sh-live > img { position: absolute; inset: 0; inline-size: 100%; block-size: 100%; max-inline-size: none; object-fit: contain; }
-.sh-live-empty { position: absolute; inset: 0; display: grid; place-content: center; justify-items: center; gap: 8px; color: rgb(255 244 235 / 38%); font-size: 11.5px; font-weight: 700; }
-.sh-live-empty svg { width: 42px; height: 42px; stroke-width: 1.5; }
+.sh-live-empty {
+  position: absolute; inset: 0; display: grid; place-content: center; justify-items: center; gap: 8px;
+  color: rgb(255 244 235 / 45%); font-size: 12px;
+}
+.sh-live-empty svg { width: 40px; height: 40px; }
 .sh-live[data-ok="true"] .sh-live-empty { display: none; }
 .sh-boxes { position: absolute; pointer-events: none; }
 .sh-pbox { position: absolute; border: 2px solid #f6c445; border-radius: 4px; box-shadow: 0 0 0 1px rgb(0 0 0 / 35%); }
 .sh-pbox span {
-  position: absolute; inset: auto auto 100% -2px; margin-block-end: 2px; padding: 1px 5px; border-radius: 4px;
-  background: #f6c445; color: #231a0c; font-size: 10px; font-weight: 820; white-space: nowrap;
+  position: absolute; inset: auto auto 100% -2px; margin-block-end: 2px; padding: 2px 6px; border-radius: 4px;
+  background: #f6c445; color: #231a0c; font-size: 11px; font-weight: 600; white-space: nowrap;
 }
 .sh-pbox[data-low="true"] span { inset: 0 auto auto 0; margin: 2px; }
 .sh-pbox[data-moving="true"] { border-color: #ff5b45; }
 .sh-pbox[data-moving="true"] span { background: #ff5b45; color: #fff; }
 .gd-capacity-track .sh-motion-fill[data-motion="true"] { background: var(--gd-coral); }
-.sh-snaps { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; }
+.sh-snaps { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
 .sh-thumb {
   position: relative; display: block; overflow: hidden; aspect-ratio: 4 / 3; padding: 0;
-  border: 1px solid var(--gd-rim); border-radius: 11px; background: #110d0b;
+  border: 1px solid var(--gd-rim); border-radius: var(--gd-radius-control); background: #110d0b;
 }
 .sh-thumb img { inline-size: 100%; block-size: 100%; object-fit: cover; }
 .sh-thumb span {
-  position: absolute; inset: auto auto 4px 4px; padding: 1px 5px; border-radius: 5px;
-  background: rgb(0 0 0 / 55%); color: #fff; font-size: 9.5px; font-weight: 760;
+  position: absolute; inset: auto auto 4px 4px; padding: 2px 6px; border-radius: 4px;
+  background: rgb(0 0 0 / 55%); color: #fff; font-size: 11px;
 }
-.gd-panel > .sh-thumb { inline-size: min(100%, 240px); margin-block-start: 10px; }
+.gd-panel > .sh-thumb { inline-size: min(100%, 240px); margin-block-start: 12px; }
 
 /* ------------------------------------------------------------- users */
 .sh-users { display: grid; gap: 12px; }
-.sh-enroll { display: flex; align-items: center; gap: 11px; border-color: var(--gd-ochre); animation: sh-pending 1.6s ease-in-out infinite; }
-.sh-enroll .sh-panel-icon { color: var(--gd-ochre); }
+.sh-enroll { display: flex; align-items: center; gap: 12px; border-color: var(--gd-ochre); }
 .sh-enroll > div { flex: 1; min-inline-size: 0; }
-.sh-enroll strong { display: block; font-size: 13px; font-weight: 810; }
-.sh-enroll small { display: block; margin-block-start: 3px; color: var(--gd-muted); font-size: 11px; }
-.sh-user-list { display: grid; gap: 6px; }
-.sh-user { display: flex; align-items: center; gap: 10px; padding: 8px 10px; border-radius: 14px; border: 1px solid var(--gd-line); background: var(--gd-inner); }
+.sh-enroll strong { display: block; font-size: 14px; font-weight: 600; }
+.sh-enroll small { display: block; margin-block-start: 4px; color: var(--gd-muted); font-size: 12px; }
+.sh-user-list { display: grid; gap: 8px; }
+.sh-user {
+  display: flex; align-items: center; gap: 12px; padding: 8px 12px; border-radius: var(--gd-radius-control);
+  border: 1px solid var(--gd-line); background: var(--gd-inner);
+}
 .sh-user[data-enabled="false"] { opacity: .66; }
 .sh-avatar {
   display: grid; place-items: center; flex: none; inline-size: 36px; block-size: 36px; border-radius: 50%;
-  background: var(--gd-primary); color: var(--gd-primary-ink); font-weight: 850;
+  background: var(--gd-primary); color: var(--gd-primary-ink); font-weight: 600;
 }
 .sh-who { flex: 1; min-inline-size: 0; }
-.sh-who strong { display: block; font-size: 12.5px; font-weight: 810; }
-.sh-who small { display: block; overflow: hidden; margin-block-start: 2px; color: var(--gd-muted); font-size: 10.5px; white-space: nowrap; text-overflow: ellipsis; }
-.sh-off { color: var(--gd-coral); font-weight: 760; }
+.sh-who strong { display: block; font-size: 14px; font-weight: 600; }
+.sh-who small {
+  display: block; overflow: hidden; margin-block-start: 2px; color: var(--gd-muted); font-size: 12px;
+  white-space: nowrap; text-overflow: ellipsis;
+}
+.sh-off { color: var(--gd-coral); }
 
 /* ------------------------------------------------------------- dialogs */
 /* Tailwind's reset sets margin: 0 on every element, which takes away the
    browser's centring of modal dialogs. */
 .gd-app .gd-dialog { margin: auto; }
-.sh-dialog-action { inline-size: 100%; margin-block-start: 10px; }
+.sh-dialog-action { inline-size: 100%; margin-block-start: 12px; }
 .sh-alerts-dialog .gd-quick-list { max-block-size: calc(100svh - 210px); overflow: auto; }
 .sh-alerts-dialog .gd-quick-list button svg { color: var(--gd-coral); }
 
-.sh-pin-dialog { max-inline-size: min(calc(100% - 26px), 340px); }
-.sh-pin-dots { display: flex; justify-content: center; gap: 12px; margin-block: 2px 16px; }
-.sh-pin-dots i { inline-size: 14px; block-size: 14px; border-radius: 50%; border: 2px solid var(--gd-muted); }
+.sh-pin-dialog { max-inline-size: min(calc(100% - 24px), 340px); }
+.sh-pin-dots { display: flex; justify-content: center; gap: 12px; margin-block: 4px 16px; }
+.sh-pin-dots i { inline-size: 12px; block-size: 12px; border-radius: 50%; border: 2px solid var(--gd-muted); }
 .sh-pin-dots i[data-filled="true"] { border-color: var(--gd-ink); background: var(--gd-ink); }
 .sh-keypad { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
 .sh-keypad button, .sh-keyboard button {
-  display: grid; place-items: center; min-block-size: 54px; padding: 0; border-radius: 16px;
+  display: grid; place-items: center; min-block-size: 56px; padding: 0; border-radius: var(--gd-radius-control);
   border: 1px solid var(--gd-rim); background: var(--gd-raised); box-shadow: inset 0 1px 0 var(--gd-gloss);
-  font-size: 22px; font-weight: 760;
+  font-size: 24px; font-weight: 500;
+  transition: background-color .15s var(--gd-ease), scale .1s var(--gd-ease);
 }
 .sh-keypad button:active, .sh-keyboard button:active { background: var(--gd-inner); }
-.sh-keypad button[data-key="✕"] { color: var(--gd-coral); font-size: 18px; }
-.sh-keypad svg, .sh-keyboard svg { width: 22px; height: 22px; }
+.sh-keypad button[data-key="✕"] { color: var(--gd-coral); }
+.sh-keypad svg, .sh-keyboard svg { width: 24px; height: 24px; }
 
-.sh-kbd-dialog { max-inline-size: min(calc(100% - 26px), 660px); }
+.sh-kbd-dialog { max-inline-size: min(calc(100% - 24px), 660px); }
 .sh-kbd-input {
-  display: block; min-block-size: 46px; margin-block-end: 10px; padding: 9px 12px; border-radius: 12px;
-  border: 1px solid var(--gd-line); background: var(--gd-inner); font-size: 19px; font-weight: 760;
+  display: block; min-block-size: 44px; margin-block-end: 12px; padding: 8px 12px; border-radius: var(--gd-radius-control);
+  border: 1px solid var(--gd-line); background: var(--gd-inner); font-size: 20px;
 }
-.sh-keyboard { display: grid; grid-template-columns: repeat(10, minmax(0, 1fr)); gap: 6px; }
-.sh-keyboard button { min-block-size: 46px; border-radius: 12px; font-size: 16px; }
+.sh-keyboard { display: grid; grid-template-columns: repeat(10, minmax(0, 1fr)); gap: 4px; }
+.sh-keyboard button { min-block-size: 44px; font-size: 16px; }
 .sh-keyboard .sh-w2 { grid-column: span 2; }
 .sh-keyboard .sh-w3 { grid-column: span 3; }
 .sh-keyboard .sh-w5 { grid-column: span 5; }
-.sh-keyboard :is(.sh-w2, .sh-w3, .sh-w5) { font-size: 13px; font-weight: 800; }
+.sh-keyboard :is(.sh-w2, .sh-w3, .sh-w5) { font-size: 14px; font-weight: 600; }
 .sh-keyboard .sh-ok { border-color: transparent; background: var(--gd-primary); color: var(--gd-primary-ink); }
-.sh-keyboard .sh-ok:disabled { opacity: .42; }
+.sh-keyboard .sh-ok:disabled { opacity: .4; }
 
-.sh-snapshot-dialog { max-inline-size: min(calc(100% - 26px), 720px); }
-.sh-snapshot { display: block; inline-size: 100%; max-block-size: calc(100svh - 190px); object-fit: contain; border-radius: 12px; background: #110d0b; }
-.sh-snapshot-caption { margin-block-start: 9px; color: var(--gd-muted); font-size: 12px; }
+.sh-snapshot-dialog { max-inline-size: min(calc(100% - 24px), 720px); }
+.sh-snapshot {
+  display: block; inline-size: 100%; max-block-size: calc(100svh - 190px); object-fit: contain;
+  border-radius: var(--gd-radius-control); background: #110d0b;
+}
+.sh-snapshot-caption { margin-block-start: 8px; color: var(--gd-muted); font-size: 12px; }
 
 /* The alarm flashes twice a second at most: a paint, not an animation loop. */
-.sh-alarm { max-inline-size: min(calc(100% - 26px), 520px); border: 2px solid var(--gd-coral); text-align: center; }
-.sh-alarm::backdrop { background: rgb(112 20 9 / 62%); backdrop-filter: none; animation: sh-alarm-flash 1s steps(1, end) infinite; }
+.sh-alarm { max-inline-size: min(calc(100% - 24px), 520px); border: 2px solid var(--gd-coral); text-align: center; }
+.gd-app .gd-dialog.sh-alarm::backdrop {
+  background: rgb(112 20 9 / 62%); -webkit-backdrop-filter: none; backdrop-filter: none;
+  animation: sh-alarm-flash 1s steps(1, end) infinite;
+}
 @keyframes sh-alarm-flash { 50% { background: rgb(168 30 12 / 80%); } }
-.sh-alarm .gd-dialog-inner { display: grid; justify-items: center; gap: 10px; padding: 22px; }
-.sh-alarm-icon { display: grid; place-items: center; inline-size: 58px; block-size: 58px; border-radius: 50%; background: var(--gd-coral); color: var(--gd-primary-ink); }
+.sh-alarm .gd-dialog-inner { display: grid; justify-items: center; gap: 12px; padding: 24px; }
+.sh-alarm-icon {
+  display: grid; place-items: center; inline-size: 56px; block-size: 56px; border-radius: 50%;
+  background: var(--gd-coral); color: var(--gd-primary-ink);
+}
 .sh-alarm-icon svg { width: 28px; height: 28px; }
 .sh-alarm h2 { color: var(--gd-coral); font-size: 28px; }
-.sh-alarm-msg { font-size: 14px; font-weight: 720; line-height: 1.4; }
-.sh-alarm-snap { max-inline-size: 100%; max-block-size: 150px; border-radius: 12px; }
-.gd-app .sh-ack { min-inline-size: 230px; min-block-size: 52px; margin-block-start: 4px; font-size: 15px; }
+.sh-alarm-msg { font-size: 14px; line-height: 1.4; }
+.sh-alarm-snap { max-inline-size: 100%; max-block-size: 150px; border-radius: var(--gd-radius-control); }
+.gd-app .sh-ack { min-inline-size: 232px; min-block-size: 52px; margin-block-start: 4px; font-size: 16px; }
 
 .sh-toast {
-  position: fixed; z-index: 20; inset: auto auto 18px 50%; translate: -50% 0;
-  display: flex; align-items: center; gap: 8px; max-inline-size: min(560px, calc(100% - 40px)); padding: 10px 16px;
-  border-radius: 999px; background: var(--gd-primary); color: var(--gd-primary-ink);
-  box-shadow: 0 10px 30px rgb(var(--gd-dark-shadow) / 35%); font-size: 12.5px; font-weight: 760;
-  animation: sh-toast-in .24s ease-out;
+  position: fixed; z-index: 20; inset: auto auto 16px 50%; translate: -50% 0;
+  display: flex; align-items: center; gap: 8px; max-inline-size: min(560px, calc(100% - 40px)); padding: 12px 16px;
+  border-radius: 12px; background: var(--gd-primary); color: var(--gd-primary-ink);
+  box-shadow: 0 8px 24px rgb(var(--gd-dark-shadow) / 30%); font-size: 13px;
+  animation: sh-toast-in .22s var(--gd-ease);
 }
 .sh-toast[data-error="true"] { background: var(--gd-coral); }
 .sh-toast svg { flex: none; width: 16px; height: 16px; }
-@keyframes sh-toast-in { from { opacity: 0; translate: -50% 10px; } }
+@keyframes sh-toast-in { from { opacity: 0; translate: -50% 8px; } }
 
 /* ------------------------------------------------------------- narrow screens */
 @media (max-width: 760px) {
   .sh-home, .sh-devices { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .sh-two, .sh-camera { grid-template-columns: minmax(0, 1fr); }
   .sh-stats { grid-template-columns: repeat(3, minmax(0, 1fr)); }
-  .sh-toast { inset-block-end: calc(76px + env(safe-area-inset-bottom)); }
+  .sh-toast { inset-block-end: calc(80px + env(safe-area-inset-bottom)); }
 }
 @media (max-width: 420px) {
   .sh-devices { grid-template-columns: minmax(0, 1fr); }
@@ -294,24 +343,42 @@
 }
 
 /* ------------------------------------------------------------- the kiosk
-   The hub's own 7" screen is 800x480: every pixel of height counts, so the
-   frame tightens, the dock moves to the side only and the stage fills the
-   rest of the screen (it scrolls inside, the page never does). */
+   The hub's own 7" screen is 800x480: every pixel of height counts. The top
+   bar spans the screen; the dock is a rail of its own on the left, beside
+   the stage rather than over its edge, so no line runs through it; the stage
+   fills the rest and scrolls inside (the page never does). */
 @media (min-width: 761px) and (max-height: 620px) {
-  .gd-surround { inline-size: auto; margin-inline: 34px 12px; padding-block: 8px 0; }
-  .gd-top { min-block-size: 46px; gap: 10px; padding: 4px 5px 4px 7px; }
+  /* No live frost here: the Pi's GPU would redo the blur on every frame in
+     which anything under the glass moves (scrolling, the fan, a dialog).
+     The frost is painted into the photo once instead: background-kiosk-*.jpg
+     are background.jpg at 800x480 with the filter of .gd-background, the
+     gradients of .gd-app::before and blur(12px) saturate(1.24) baked in. */
+  .gd-app .gd-background { display: none; }
+  .gd-app::before { z-index: -2; background: url("/background-kiosk-light.jpg") center / cover; }
+  .gd-app[data-theme="dark"]::before { background-image: url("/background-kiosk-dark.jpg"); }
+  .gd-app :is(.gd-top, .gd-dock, .gd-stage) { -webkit-backdrop-filter: none; backdrop-filter: none; }
+  .gd-app .gd-dialog::backdrop { -webkit-backdrop-filter: none; backdrop-filter: none; background: rgb(30 21 17 / 58%); }
+  /* Scroll on the compositor: moving a layer, not repainting the panels. */
+  .gd-stage-scroll { will-change: scroll-position; }
+
+  /* The corners nest: stage 34 - padding 12 = card 22; card 22 - padding 12 = control 10. */
+  .gd-app { --gd-radius-card: 22px; --gd-pad-card: 12px; }
+  .gd-surround { inline-size: auto; margin-inline: 8px; padding-block: 8px 0; }
+  /* The logo stands over the dock's column: both are centred 35px from the left. */
+  .gd-top { min-block-size: 48px; gap: 12px; padding: 3px 3px 3px 10px; }
   .gd-logo { inline-size: 32px; block-size: 32px; }
-  .gd-logo svg { width: 17px; height: 17px; }
-  .gd-top .gd-icon-button { min-inline-size: 36px; min-block-size: 36px; }
-  .gd-stage-wrap { margin-block-start: 8px; }
-  .gd-stage { border-radius: 26px; }
-  .gd-stage-scroll { block-size: calc(100svh - 72px); padding: 14px 18px 18px 36px; }
+  .gd-logo svg { width: 16px; height: 16px; }
+  .gd-top .gd-icon-button { min-inline-size: 40px; min-block-size: 40px; }
+  .gd-stage-wrap { margin-block-start: 8px; margin-inline-start: 62px; }
+  .gd-stage { border-radius: 34px; }
+  .gd-stage-scroll { block-size: calc(100svh - 74px); padding: 16px 12px; }
   .gd-dock-bottom, .gd-footer { display: none; }
-  .gd-dock-side { inset-inline-start: -26px; top: 50%; translate: 0 -50%; }
+  .gd-dock-side { inset-inline-start: -62px; top: 50%; translate: 0 -50%; }
   .gd-app .gd-dock-tip { display: none !important; }
   .gd-view-head { margin-block-end: 12px; }
-  .gd-view-head h1 { font-size: 26px; }
-  .gd-view-head p { margin-block-start: 4px; font-size: 11.5px; }
+  .gd-view-head h1 { font-size: 28px; }
+  .gd-view-head p { margin-block-start: 4px; font-size: 12px; }
   .gd-metric { min-block-size: 96px; }
-  .sh-keypad button { min-block-size: 50px; }
+  .sh-big, .gd-metric-value { font-size: 28px; }
+  .sh-keypad button { min-block-size: 52px; }
 }

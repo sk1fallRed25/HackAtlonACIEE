@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties } from "react";
-import { CameraOff, Image, ScanLine, Activity } from "lucide-react";
+import { CameraOff } from "lucide-react";
 
 import { Panel } from "@/components/ui/glassy-dashboard";
 import { aiView, fmtTime, snapshotURL, type HubEvent, type HubState, type Person, type Tone } from "@/lib/hub";
@@ -15,43 +15,40 @@ export function CameraView({ s, events }: { s: HubState; events: HubEvent[] }) {
   const snaps = events.filter((e) => e.snapshot).slice(0, 8);
 
   let state: string, sub: string;
-  if (!a.enabled) [state, sub] = ["off", "not configured on this hub"];
-  else if (!a.ready) [state, sub] = ["off", a.error || "loading the model…"];
-  else if (!a.active) [state, sub] = ["idle", "runs while armed or while this view is open"];
-  else if (!looking) [state, sub] = ["…", a.error || "waiting for camera frames"];
+  if (!a.enabled) [state, sub] = ["Off", "Not configured on this hub"];
+  else if (!a.ready) [state, sub] = ["Off", a.error || "Loading the model…"];
+  else if (!a.active) [state, sub] = ["Idle", "Runs while armed or while this view is open"];
+  else if (!looking) [state, sub] = ["Waiting", a.error || "Waiting for camera frames"];
   else {
-    state = persons.length === 0 ? "nobody" : persons.length === 1 ? "1 person" : `${persons.length} people`;
+    state = persons.length === 0 ? "Nobody" : persons.length === 1 ? "1 person" : `${persons.length} people`;
     sub = `${a.model} · ${a.infer_ms} ms · on the Pi`;
   }
   const aiTone: Tone | undefined = persons.some((p) => p.moving) ? "coral" : persons.length ? "ochre" : undefined;
 
-  const status = !c.enabled ? "camera disabled"
-    : c.ok ? `live · ${c.fps.toFixed(1)} fps${c.motion ? " · MOTION" : ""}`
-    : "camera: " + (c.error || "offline");
+  const status = !c.enabled ? "Camera disabled"
+    : c.ok ? `Live · ${c.fps.toFixed(1)} fps${c.motion ? " · motion" : ""}`
+    : "Camera: " + (c.error || "offline");
   const statusTone: Tone = !c.enabled ? "ink" : !c.ok ? "ochre" : c.motion ? "coral" : "teal";
   const score = c.score || 0;
 
   return (
     <>
-      <ViewHead title="Camera" description="Live view with the AI person detection running on the Pi."
+      <ViewHead title="Camera" description="Live view with AI person detection, running on the Pi"
         actions={<Status tone={statusTone}>{status}</Status>} />
       <div className="sh-camera">
         <LiveView persons={persons} ok={c.enabled && c.ok} status={status} />
         <div className="sh-camera-side">
-          <Panel title="AI person detection" subtitle={sub} tone={aiTone}
-            action={<span className="gd-list-icon sh-panel-icon" aria-hidden="true"><ScanLine /></span>}>
+          <Panel title="AI person detection" subtitle={sub} tone={aiTone}>
             <Big tone={aiTone}>{state}</Big>
           </Panel>
-          <Panel title="Motion score" subtitle={`${(score * 100).toFixed(1)}% of the image changed`}
-            action={<span className="gd-list-icon sh-panel-icon" aria-hidden="true"><Activity /></span>}>
+          <Panel title="Motion score" subtitle={`${(score * 100).toFixed(1)}% of the image changed`}>
             <div className="gd-capacity-track" role="meter" aria-label="Motion score" aria-valuemin={0} aria-valuemax={100}
               aria-valuenow={Math.round(Math.min(100, score * 400))}>
               <span className="gd-fill sh-motion-fill" data-motion={c.motion}
                 style={{ width: `${Math.min(100, score * 400)}%` } as CSSProperties} />
             </div>
           </Panel>
-          <Panel title="Snapshots" subtitle="Taken on alarms" className="sh-snaps-panel"
-            action={<span className="gd-list-icon sh-panel-icon" aria-hidden="true"><Image /></span>}>
+          <Panel title="Snapshots" subtitle="Taken on alarms" className="sh-snaps-panel">
             <div className="sh-snaps">
               {snaps.map((e) => (
                 <button type="button" className="sh-thumb" key={e.id} onClick={() => showSnapshot(e.snapshot!, `${fmtTime(e.time)} · ${e.msg}`)}>
@@ -60,7 +57,7 @@ export function CameraView({ s, events }: { s: HubState; events: HubEvent[] }) {
                 </button>
               ))}
             </div>
-            {snaps.length === 0 && <p className="gd-empty">No snapshots yet.</p>}
+            {snaps.length === 0 && <p className="gd-empty">No snapshots yet</p>}
           </Panel>
         </div>
       </div>
@@ -126,7 +123,7 @@ function Stream({ persons, fail }: { persons: Person[]; fail: () => void }) {
           {persons.map((p, i) => (
             <div key={i} className="sh-pbox" data-moving={p.moving} data-low={p.y < 0.06}
               style={{ left: `${p.x * 100}%`, top: `${p.y * 100}%`, width: `${p.w * 100}%`, height: `${p.h * 100}%` }}>
-              <span>person {Math.round(p.score * 100)}%{p.moving ? " · moving" : ""}</span>
+              <span>Person {Math.round(p.score * 100)}%{p.moving ? " · moving" : ""}</span>
             </div>
           ))}
         </div>

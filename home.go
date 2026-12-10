@@ -273,7 +273,7 @@ func (h *Home) process(prev Telemetry, had bool, t Telemetry, now time.Time) {
 	if triggerEdge {
 		switch t.Trigger {
 		case TriggerLockdownReject:
-			h.events.Add(LevelWarn, "door", "Arduino refused UNLOCK: lockdown is active", map[string]any{"seq": t.Seq})
+			h.events.Add(LevelWarn, "door", "Arduino refused to unlock: lockdown is active", map[string]any{"seq": t.Seq})
 			if h.pending != nil && h.pending.Cmd == "UNLOCK" {
 				h.pending = nil // a definite answer: do not retry
 			}
@@ -348,7 +348,7 @@ func (h *Home) checkGas(t Telemetry, reported bool, now time.Time) {
 func (h *Home) startGas(t Telemetry, now time.Time) {
 	h.gasEmergency, h.gasStart = true, now
 	h.appl.GasEmergency(true)
-	e := h.events.Add(LevelAlert, "gas", fmt.Sprintf("GAS EMERGENCY (sensor %d) — heating cut, ventilation at maximum; the door is not opened automatically", t.Gas), map[string]any{"gas": t.Gas})
+	e := h.events.Add(LevelAlert, "gas", fmt.Sprintf("Gas emergency (sensor %d) — heating cut, ventilation at maximum; the door is not opened automatically", t.Gas), map[string]any{"gas": t.Gas})
 	h.banner = &Banner{Level: LevelAlert, Kind: "gas", Msg: "Gas leak detected — leave the house", At: e.Time}
 }
 
@@ -371,7 +371,7 @@ func (h *Home) checkHeat(t Telemetry, now time.Time) {
 	if !h.heatAlarm && h.heatHigh >= 3 {
 		h.heatAlarm, h.heatStart = true, now
 		h.appl.HeatAlarm(true)
-		e := h.events.Add(LevelAlert, "fire", fmt.Sprintf("HIGH TEMPERATURE %.1f°C (alarm at %.0f°C) — possible fire, heating cut", *t.Temp, limit), map[string]any{"t": *t.Temp})
+		e := h.events.Add(LevelAlert, "fire", fmt.Sprintf("High temperature %.1f°C (alarm at %.0f°C) — possible fire, heating cut", *t.Temp, limit), map[string]any{"t": *t.Temp})
 		h.banner = &Banner{Level: LevelAlert, Kind: "heat", Msg: fmt.Sprintf("Temperature %.1f°C — possible fire", *t.Temp), At: e.Time}
 	}
 	if h.heatAlarm && h.heatOK >= 20 && now.Sub(h.heatStart) > 15*time.Second { // ~5 s of normal readings
@@ -384,7 +384,7 @@ func (h *Home) checkHeat(t Telemetry, now time.Time) {
 func (h *Home) onRelay(had bool, t Telemetry, now time.Time) {
 	if t.Relay == 0 {
 		if had {
-			h.events.Add(LevelInfo, "door", "Door LOCKED (relay 0) — "+t.Trigger, map[string]any{"relay": 0, "trigger": t.Trigger, "seq": t.Seq})
+			h.events.Add(LevelInfo, "door", "Door locked (relay 0) — "+t.Trigger, map[string]any{"relay": 0, "trigger": t.Trigger, "seq": t.Seq})
 		}
 		if h.pending != nil && h.pending.Cmd == "LOCK" {
 			h.pending = nil
@@ -411,7 +411,7 @@ func (h *Home) onRelay(had bool, t Telemetry, now time.Time) {
 	}
 	// Source = who asked (hub's record); the Arduino's own trigger is shown
 	// when it differs (the current sketch reports DASHBOARD_UI for every UNLOCK).
-	msg := "Door UNLOCKED (relay 1) — " + source
+	msg := "Door unlocked (relay 1) — " + source
 	if who != "" {
 		msg += " · " + who
 	}
@@ -431,7 +431,7 @@ func (h *Home) onRelay(had bool, t Telemetry, now time.Time) {
 	}
 	if h.lockdownActive() {
 		h.sendLocked(CmdLock())
-		h.alert("security", "Door unlocked during LOCKDOWN — re-locked", "")
+		h.alert("security", "Door unlocked during lockdown — re-locked", "")
 	}
 }
 
@@ -474,7 +474,7 @@ func (h *Home) onScan(tag string, now time.Time) {
 			h.sendLocked(c)
 		}
 	case known && u.Enabled:
-		h.alert("access", "Access denied for "+u.Name+": system is in LOCKDOWN", "")
+		h.alert("access", "Access denied for "+u.Name+": system is in lockdown", "")
 		h.rearmRFID()
 	case known:
 		h.events.Add(LevelWarn, "access", "Access denied: tag of "+u.Name+" is disabled", data)
@@ -535,7 +535,7 @@ func (h *Home) evaluateIntrusion(now time.Time) {
 			snap = h.cam.Snapshot("intruder")
 		}
 		h.intruder = &Intrusion{At: now, Reason: reason, Snapshot: snap, person: person}
-		h.alert("security", "INTRUDER DETECTED ("+reason+")", snap)
+		h.alert("security", "Intruder detected ("+reason+")", snap)
 		h.appl.AllLights(true)
 		h.engageLockdown("intruder detected", snap)
 		return
@@ -651,13 +651,13 @@ func (h *Home) Tick(now time.Time) {
 				h.sendLocked(CmdLockdown(h.wantLockdown))
 			} else {
 				h.lockdownSync = false
-				h.events.Add(LevelAlert, "security", "Arduino did not confirm the LOCKDOWN command after 5 attempts", nil)
+				h.events.Add(LevelAlert, "security", "Arduino did not confirm the lockdown command after 5 attempts", nil)
 			}
 		}
 	}
 	if h.mode == "AWAY" && !h.armed && !now.Before(h.armAt) {
 		h.armed, changed = true, true
-		h.events.Add(LevelInfo, "security", "System ARMED — intruder detection active", nil)
+		h.events.Add(LevelInfo, "security", "System armed — intruder detection active", nil)
 	}
 	if h.mode == "AWAY" {
 		changed = true // countdown on screen
@@ -698,7 +698,7 @@ func (h *Home) lockdownActive() bool {
 
 func (h *Home) engageLockdown(reason, snap string) {
 	if !h.wantLockdown {
-		h.events.AddEvent(Event{Level: LevelAlert, Kind: "security", Msg: "LOCKDOWN requested: " + reason, Snapshot: snap})
+		h.events.AddEvent(Event{Level: LevelAlert, Kind: "security", Msg: "Lockdown requested: " + reason, Snapshot: snap})
 	}
 	h.wantLockdown, h.lockdownSync, h.lockdownTries, h.lockdownSent = true, true, 0, time.Now()
 	h.sendLocked(CmdLockdown(true))
@@ -717,10 +717,10 @@ func (h *Home) setMode(mode, by string) {
 	if mode == "AWAY" {
 		h.armed, h.armAt = false, time.Now().Add(h.cfg.ExitDelay)
 		h.appl.AllLights(false)
-		h.events.Add(LevelInfo, "security", fmt.Sprintf("AWAY mode set by %s — arming in %s", by, h.cfg.ExitDelay), nil)
+		h.events.Add(LevelInfo, "security", fmt.Sprintf("Away mode set by %s — arming in %s", by, h.cfg.ExitDelay), nil)
 	} else {
 		h.armed = false
-		h.events.Add(LevelInfo, "security", "System DISARMED by "+by, nil)
+		h.events.Add(LevelInfo, "security", "System disarmed by "+by, nil)
 	}
 }
 
@@ -763,7 +763,7 @@ func (h *Home) UnlockDoor(by string, ms int) error {
 	return h.do(func() error {
 		switch {
 		case h.lockdownActive():
-			return errors.New("LOCKDOWN is active — release it first (PIN)")
+			return errors.New("Lockdown is active — release it first with the PIN")
 		case !h.online:
 			return errors.New("Arduino is offline — cannot unlock")
 		case ms == 0:
@@ -776,7 +776,7 @@ func (h *Home) UnlockDoor(by string, ms int) error {
 			return err
 		}
 		h.pending = newPending(c, TriggerDashboard, by, time.Now())
-		h.events.Add(LevelInfo, "door", "UNLOCK requested from "+by+" — waiting for the Arduino to confirm", map[string]any{"ms": ms})
+		h.events.Add(LevelInfo, "door", "Unlock requested from "+by+" — waiting for the Arduino to confirm", map[string]any{"ms": ms})
 		return nil
 	})
 }
@@ -790,7 +790,7 @@ func (h *Home) LockDoor(by string) error {
 			return err
 		}
 		h.pending = newPending(CmdLock(), TriggerDashboard, by, time.Now())
-		h.events.Add(LevelInfo, "door", "LOCK requested from "+by, nil)
+		h.events.Add(LevelInfo, "door", "Lock requested from "+by, nil)
 		return nil
 	})
 }
@@ -824,7 +824,7 @@ func (h *Home) SetLockdown(on bool, pin, by string) error {
 		h.wantLockdown, h.lockdownSync, h.lockdownTries, h.lockdownSent = false, true, 0, time.Now()
 		h.intruder = nil
 		h.sendLocked(CmdLockdown(false))
-		h.events.Add(LevelInfo, "security", "LOCKDOWN release requested by "+by, nil)
+		h.events.Add(LevelInfo, "security", "Lockdown release requested by "+by, nil)
 		return nil
 	})
 }
