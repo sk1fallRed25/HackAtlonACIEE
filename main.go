@@ -101,7 +101,7 @@ func main() {
 	send := func(c Command) error { return link.Send(c) }
 	home := NewHome(HomeConfig{
 		UnlockMs: *unlockMs, ExitDelay: *exitDelay, GasAlarmBelow: *gasBelow,
-		RFIDAuthority: *rfidAuth, PINHash: HashPIN(pin), TempAlarmAbove: *tempAbove,
+		RFIDAuthority: *rfidAuth, PINHash: HashPIN(pin), TempAlarmAbove: *tempAbove, Sim: *sim,
 	}, verifier, users, events, NewAppliances(), cam, send, notify)
 
 	var simA *SimArduino
